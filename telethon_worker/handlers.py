@@ -1,0 +1,411 @@
+import asyncio
+import logging
+import random
+import uuid
+from pathlib import Path
+from telethon import events
+from telethon.errors import ChatForwardsRestrictedError
+from telethon.tl.functions.messages import SendMultiMediaRequest
+from telethon.tl.types import (
+    DocumentAttributeVideo,
+    InputMediaUploadedDocument,
+    InputMediaUploadedPhoto,
+    InputSingleMedia,
+    Message,
+)
+from config.settings import (
+    STAGING_GROUP_ID,
+    TARGET_CHANNEL_ID,
+    TEMP_DIR,
+)
+from database.db import (
+    add_published_record,
+    get_recent_media_phashes,
+    get_recent_published_records,
+    get_source_channel_ids,
+    is_bot_active,
+    log_daily_stat,
+    normalize_channel_id,
+)
+from services.gemini_service import (
+    analyze_image_watermark,
+    analyze_video_frames_watermark,
+    check_duplicate_news,
+)
+from services.media_processor import (
+    _get_video_info,
+    cleanup_temp_files,
+    compute_image_phash,
+    extract_video_frames,
+    is_duplicate_phash,
+    replace_image_watermark,
+    replace_video_watermark,
+)
+from services.text_cleaner import clean_and_sign_text, extract_clean_summary
+from telethon_worker.client import telethon_client
+
+logger = logging.getLogger(__name__)
+
+# محدودسازی پردازش هم‌زمان به حداکثر ۲ پست برای جلوگیری از فشار روی RAM و FFmpeg
+_PROCESSING_SEMAPHORE = asyncio.Semaphore(2)
+
+
+def _is_video_message(msg: Message) -> bool:
+    """تشخیص اینکه پیام دارای فایل ویدیویی است (نه گیف کوتاه بی‌صدا و نه استیکر)."""
+    if not msg.media or not msg.file:
+        return False
+    mime = getattr(msg.file, "mime_type", "") or ""
+    if mime.startswith("video/"):
+        if getattr(msg, "gif", False):
+            return False
+        return True
+    return False
+
+
+def _is_photo_message(msg: Message) -> bool:
+    """تشخیص اینکه پیام دارای تصویر (Photo یا فایل عکس) است."""
+    if msg.photo:
+        return True
+    if msg.file:
+        mime = getattr(msg.file, "mime_type", "") or ""
+        if mime.startswith("image/") and not mime.endswith("webp"):
+            return True
+    return False
+
+
+def _extract_combined_raw_text(ordered_messages: list[Message]) -> str:
+    """استخراج و ترکیب هوشمند متن از تمام پیام‌ها/اسلایدهای یک پست بدون تکرار."""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for m in ordered_messages:
+        txt = (m.raw_text or "").strip()
+        if txt and txt not in seen:
+            seen.add(txt)
+            parts.append(txt)
+    return "\n\n".join(parts)
+
+
+async def _forward_to_staging(messages: list[Message]) -> None:
+    """ارسال نسخه خام پست (تکی یا اسلایدی/آلبومی) به گروه واسط."""
+    try:
+        norm_staging = normalize_channel_id(STAGING_GROUP_ID)
+        ordered_msgs = sorted(messages, key=lambda m: m.id)
+        await telethon_client.forward_messages(
+            entity=norm_staging,
+            messages=[m.id for m in ordered_msgs],
+            from_peer=ordered_msgs[0].peer_id,
+        )
+    except ChatForwardsRestrictedError:
+        logger.info("کانال مبدا فوروارد مستقیم را قفل کرده است؛ نسخه خام قابل فوروارد به گروه واسط نبود.")
+    except Exception as e:
+        logger.warning(f"خطا در ارسال پست به گروه واسط: {e}")
+
+
+async def _process_single_photo(msg: Message) -> tuple[bool, Path | None, str | None, bool, list[Path]]:
+    """
+    دانلود و تحلیل یک تصویر.
+    خروجی: (مجاز_به_انتشار, مسیر_فایل_نهایی, مقدار_phash, آیا_واترمارک_جایگزین_شد, لیست_فایل‌های_موقت)
+    """
+    temp_files: list[Path] = []
+    raw_path = TEMP_DIR / f"raw_img_{uuid.uuid4().hex[:10]}.jpg"
+    downloaded = await telethon_client.download_media(msg, file=str(raw_path))
+    if not downloaded:
+        return False, None, None, False, temp_files
+
+    dl_path = Path(downloaded)
+    temp_files.append(dl_path)
+
+    # ۱. بررسی اثر انگشت تصویری (pHash)
+    phash = await compute_image_phash(dl_path)
+    existing_phashes = await get_recent_media_phashes()
+    if is_duplicate_phash(phash, existing_phashes):
+        logger.info("تصویر تکراری تشخیص داده شد (pHash). پست مسدود شد.")
+        await log_daily_stat("duplicate_blocked")
+        return False, None, phash, False, temp_files
+
+    # ۲. بررسی واترمارک با جمینای
+    wm_result = await analyze_image_watermark(dl_path)
+    if wm_result.api_failed:
+        logger.warning("تحلیل واترمارک تصویر به دلیل خطای API ناموفق بود؛ پست برای ایمنی منتشر نشد.")
+        return False, None, phash, False, temp_files
+
+    final_path = dl_path
+    wm_replaced = False
+
+    if wm_result.has_watermark and not wm_result.is_official_agency:
+        if wm_result.box_2d:
+            logger.info(f"واترمارک کانال هواداری شناسایی شد ({wm_result.detected_name})؛ در حال جایگزینی لوگو...")
+            replaced_path = await replace_image_watermark(dl_path, wm_result.box_2d)
+            if replaced_path != dl_path:
+                temp_files.append(replaced_path)
+                final_path = replaced_path
+                wm_replaced = True
+                await log_daily_stat("wm_replaced")
+        else:
+            logger.warning("واترمارک غیررسمی تشخیص داده شد ولی مختصات دقیق در دسترس نبود؛ انتشار متوقف شد.")
+            return False, None, phash, False, temp_files
+
+    return True, final_path, phash, wm_replaced, temp_files
+
+
+async def _process_single_video(msg: Message) -> tuple[bool, Path | None, str | None, bool, list[Path]]:
+    """
+    دانلود و تحلیل یک ویدیو (بررسی واترمارک متحرک/ثابت و اثر انگشت فریم).
+    خروجی: (مجاز_به_انتشار, مسیر_فایل_نهایی, مقدار_phash, آیا_واترمارک_جایگزین_شد, لیست_فایل‌های_موقت)
+    """
+    temp_files: list[Path] = []
+    raw_path = TEMP_DIR / f"raw_vid_{uuid.uuid4().hex[:10]}.mp4"
+    downloaded = await telethon_client.download_media(msg, file=str(raw_path))
+    if not downloaded:
+        return False, None, None, False, temp_files
+
+    dl_path = Path(downloaded)
+    temp_files.append(dl_path)
+
+    # ۱. استخراج ۳ فریم کلیدی از ابتدا، وسط و انتهای ویدیو
+    frames = await extract_video_frames(dl_path)
+    temp_files.extend(frames)
+    if not frames:
+        logger.warning("استخراج فریم از ویدیو ناموفق بود؛ انتشار برای ایمنی متوقف شد.")
+        return False, None, None, False, temp_files
+
+    # ۲. محاسبه pHash روی فریم میانی برای تشخیص ویدیوی تکراری
+    mid_frame = frames[len(frames) // 2]
+    phash = await compute_image_phash(mid_frame)
+    existing_phashes = await get_recent_media_phashes()
+    if is_duplicate_phash(phash, existing_phashes):
+        logger.info("ویدیوی تکراری تشخیص داده شد (pHash). پست مسدود شد.")
+        await log_daily_stat("duplicate_blocked")
+        return False, None, phash, False, temp_files
+
+    # ۳. بررسی واترمارک ثابت یا متحرک با جمینای
+    vid_wm = await analyze_video_frames_watermark(frames)
+    if vid_wm.api_failed:
+        logger.warning("تحلیل واترمارک ویدیو به دلیل خطای API ناموفق بود؛ انتشار متوقف شد.")
+        return False, None, phash, False, temp_files
+
+    if vid_wm.has_fan_watermark and not vid_wm.is_official_agency:
+        if vid_wm.is_moving:
+            logger.info(f"ویدیو دارای واترمارک متحرک کانال هواداری است ({vid_wm.detected_name})؛ ویدیو مسدود شد.")
+            await log_daily_stat("animated_wm_blocked")
+            return False, None, phash, False, temp_files
+
+        if vid_wm.box_2d:
+            logger.info(f"واترمارک ثابت کانال هواداری روی ویدیو شناسایی شد ({vid_wm.detected_name})؛ در حال جایگزینی...")
+            replaced_vid = await replace_video_watermark(dl_path, vid_wm.box_2d)
+            if replaced_vid != dl_path:
+                temp_files.append(replaced_vid)
+                await log_daily_stat("wm_replaced")
+                return True, replaced_vid, phash, True, temp_files
+        logger.warning("واترمارک غیررسمی روی ویدیو دیده شد ولی مختصات دقیق به دست نیامد؛ انتشار متوقف شد.")
+        return False, None, phash, False, temp_files
+
+    return True, dl_path, phash, False, temp_files
+
+
+async def _send_slidable_album(target_entity: int, files: list[Path], caption: str) -> None:
+    """
+    ارسال آلبوم چندرسانه‌ای به صورت یکپارچه و اسلایدی (Carousel) در کانال مقصد.
+    در صورت عدم پشتیبانی نسخه لایه MTProto از پرچم اسلاید، به‌صورت خودکار به ارسال آلبوم استاندارد برمی‌گردد.
+    """
+    try:
+        input_peer = await telethon_client.get_input_entity(target_entity)
+        multi_media_items: list[InputSingleMedia] = []
+
+        for idx, file_path in enumerate(files):
+            uploaded = await telethon_client.upload_file(file_path)
+            is_vid = file_path.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi"}
+
+            if is_vid:
+                duration, width, height = await _get_video_info(file_path)
+                media_obj = InputMediaUploadedDocument(
+                    file=uploaded,
+                    mime_type="video/mp4",
+                    attributes=[
+                        DocumentAttributeVideo(
+                            duration=max(1, int(duration)),
+                            w=max(1, width),
+                            h=max(1, height),
+                            supports_streaming=True,
+                        )
+                    ],
+                )
+            else:
+                media_obj = InputMediaUploadedPhoto(file=uploaded)
+
+            slide_caption = caption if idx == 0 else ""
+            item_kwargs: dict = {
+                "media": media_obj,
+                "message": slide_caption,
+            }
+            if "random_id" in InputSingleMedia.__init__.__code__.co_varnames:
+                item_kwargs["random_id"] = random.randrange(-(2**63), 2**63)
+
+            multi_media_items.append(InputSingleMedia(**item_kwargs))
+
+        request_kwargs: dict = {
+            "peer": input_peer,
+            "multi_media": multi_media_items,
+        }
+        if "show_above_text" in SendMultiMediaRequest.__init__.__code__.co_varnames:
+            request_kwargs["show_above_text"] = True
+
+        await telethon_client(SendMultiMediaRequest(**request_kwargs))
+
+    except Exception as e:
+        logger.warning(f"ارسال سطح پایین اسلایدی ناموفق بود، سوئیچ به ارسال استاندارد آلبوم: {e}")
+        await telethon_client.send_file(
+            entity=target_entity,
+            file=files,
+            caption=caption,
+            supports_streaming=True,
+            allow_cache=False,
+        )
+
+
+async def _handle_post_pipeline(messages: list[Message]) -> None:
+    """خط لوله کامل پردازش و انتشار یک پست (تکی، آلبومی یا اسلایدی)."""
+    async with _PROCESSING_SEMAPHORE:
+        all_temp_files: list[Path] = []
+        try:
+            ordered_messages = sorted(messages, key=lambda m: m.id)
+
+            # ۱. ارسال نسخه خام به گروه واسط
+            await _forward_to_staging(ordered_messages)
+
+            # استخراج و ترکیب متن/کپشن اصلی پست از تمام اسلایدها
+            raw_text = _extract_combined_raw_text(ordered_messages)
+            clean_summary = extract_clean_summary(raw_text)
+
+            # ۲. بررسی تکراری بودن متن خبر با هوش مصنوعی جمینای
+            if clean_summary and len(clean_summary) >= 15:
+                recent_records = await get_recent_published_records()
+                dup_res = await check_duplicate_news(clean_summary, recent_records)
+                if dup_res.is_duplicate:
+                    logger.info(f"خبر متنی تکراری مسدود شد | دلیل: {dup_res.reason}")
+                    await log_daily_stat("duplicate_blocked")
+                    return
+
+            has_media = any(_is_photo_message(m) or _is_video_message(m) for m in ordered_messages)
+            final_caption = clean_and_sign_text(raw_text, is_caption=has_media)
+            norm_target = normalize_channel_id(TARGET_CHANNEL_ID)
+
+            # ۳. حالت الف: پست فقط متنی است (بدون عکس و ویدیو)
+            if not has_media:
+                if not raw_text:
+                    return
+                await telethon_client.send_message(
+                    entity=norm_target,
+                    message=final_caption,
+                    link_preview=False,
+                )
+                await add_published_record(text_summary=clean_summary, media_phash=None)
+                await log_daily_stat("published")
+                logger.info("پست متنی جدید با موفقیت در کانال اصلی منتشر شد.")
+                return
+
+            # ۴. حالت ب: پست دارای رسانه (تکی یا آلبوم/اسلایدی)
+            ready_files: list[Path] = []
+            recorded_phashes: list[str] = []
+
+            for m in ordered_messages:
+                if _is_photo_message(m):
+                    ok, f_path, phash, _, temps = await _process_single_photo(m)
+                    all_temp_files.extend(temps)
+                    if not ok or not f_path:
+                        return
+                    ready_files.append(f_path)
+                    if phash:
+                        recorded_phashes.append(phash)
+
+                elif _is_video_message(m):
+                    ok, f_path, phash, _, temps = await _process_single_video(m)
+                    all_temp_files.extend(temps)
+                    if not ok or not f_path:
+                        return
+                    ready_files.append(f_path)
+                    if phash:
+                        recorded_phashes.append(phash)
+
+            if not ready_files:
+                logger.info("هیچ رسانه قابل انتشاری در پست یافت نشد.")
+                return
+
+            # انتشار نهایی: اگر ۱ فایل باشد معمولی و اگر چند فایل باشد به صورت آلبوم/اسلایدی منتشر می‌شود
+            if len(ready_files) == 1:
+                await telethon_client.send_file(
+                    entity=norm_target,
+                    file=ready_files[0],
+                    caption=final_caption,
+                    supports_streaming=True,
+                )
+            else:
+                await _send_slidable_album(
+                    target_entity=norm_target,
+                    files=ready_files,
+                    caption=final_caption,
+                )
+
+            if recorded_phashes:
+                for idx, ph in enumerate(recorded_phashes):
+                    await add_published_record(
+                        text_summary=clean_summary if idx == 0 else None,
+                        media_phash=ph,
+                    )
+            else:
+                await add_published_record(text_summary=clean_summary, media_phash=None)
+
+            await log_daily_stat("published")
+            logger.info(f"پست رسانه‌ای ({len(ready_files)} اسلاید/فایل) با موفقیت در کانال اصلی منتشر شد.")
+
+        except Exception as e:
+            logger.error(f"خطای غیرمنتظره در پردازش خط لوله پست: {e}", exc_info=True)
+        finally:
+            cleanup_temp_files(*all_temp_files)
+
+
+def register_telethon_handlers() -> None:
+    """ثبت هندلرهای زنده Telethon برای مانیتورینگ کانال‌های مبدا."""
+
+    @telethon_client.on(events.Album())
+    async def on_album_post(event: events.Album.Event) -> None:
+        if not event.chat_id:
+            return
+        norm_chat = normalize_channel_id(event.chat_id)
+        source_ids = await get_source_channel_ids()
+        if norm_chat not in source_ids:
+            return
+
+        if not await is_bot_active():
+            logger.debug("ربات خاموش است؛ پست آلبومی/اسلایدی نادیده گرفته شد.")
+            return
+
+        logger.info(f"پست آلبومی/اسلایدی جدید ({len(event.messages)} اسلاید) از کانال {norm_chat} دریافت شد.")
+        await _handle_post_pipeline(list(event.messages))
+
+    @telethon_client.on(events.NewMessage())
+    async def on_single_post(event: events.NewMessage.Event) -> None:
+        # نادیده گرفتن پیام‌های سرویسی تلگرام (مثل تغییر عکس پروفایل کانال مبدا یا پین کردن پیام)
+        if event.message.action is not None:
+            return
+        # پیام‌های عضو آلبوم یا پست اسلایدی دارای grouped_id هستند و در هندلر Album بالا پردازش می‌شوند
+        if event.message.grouped_id is not None:
+            return
+        if not event.chat_id:
+            return
+
+        norm_chat = normalize_channel_id(event.chat_id)
+        source_ids = await get_source_channel_ids()
+        if norm_chat not in source_ids:
+            return
+
+        if not await is_bot_active():
+            logger.debug("ربات خاموش است؛ پست دریافتی نادیده گرفته شد.")
+            return
+
+        logger.info(f"پست جدید (ID: {event.message.id}) از کانال {norm_chat} دریافت شد.")
+        await _handle_post_pipeline([event.message])
+
+    logger.info("هندلرهای مانیتورینگ زنده Telethon (شامل پست‌های اسلایدی) با موفقیت ثبت شدند.")
+
+    

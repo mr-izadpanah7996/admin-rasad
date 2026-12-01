@@ -1,0 +1,273 @@
+import asyncio
+import json
+import logging
+from pathlib import Path
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+from config.settings import (
+    GEMINI_API_KEYS,
+    GEMINI_MODEL_NAME,
+    ALLOWED_NEWS_AGENCIES,
+)
+
+logger = logging.getLogger(__name__)
+
+# تنظیمات تلاش مجدد هنگام بروز خطای شبکه، شلوغی سرور یا محدودیت کلید
+MAX_RETRY_ATTEMPTS: int = 7
+RETRY_DELAY_SECONDS: float = 5.0
+
+
+# ==========================================
+# ۱. مدل‌های خروجی ساختاریافته (Structured Outputs)
+# ==========================================
+
+class ImageWatermarkResult(BaseModel):
+    has_watermark: bool = Field(description="آیا روی تصویر هرگونه واترمارک، لوگو، تگ کانال یا آیدی متنی وجود دارد؟")
+    is_official_agency: bool = Field(description="آیا این واترمارک متعلق به خبرگزاری‌های رسمی یا باشگاه پرسپولیس است؟")
+    detected_name: str = Field(default="", description="نام خبرگزاری یا متن آیدی شناسایی‌شده روی تصویر")
+    box_2d: list[int] = Field(
+        default_factory=list,
+        description="مختصات کادر واترمارک کانال هواداری به فرمت [ymin, xmin, ymax, xmax] در بازه 0 تا 1000. اگر واترمارک نیست یا خبرگزاری رسمی است خالی باشد."
+    )
+    api_failed: bool = Field(default=False, description="در صورت شکست کامل ارتباط با جمینای True می‌شود تا پست به اشتباه منتشر نشود")
+
+
+class VideoWatermarkResult(BaseModel):
+    has_fan_watermark: bool = Field(description="آیا واترمارک یا آیدی متعلق به کانال‌های هواداری (غیررسمی) در فریم‌ها دیده می‌شود؟")
+    is_official_agency: bool = Field(description="آیا واترمارک متعلق به خبرگزاری رسمی یا شبکه تلویزیونی/باشگاه پرسپولیس است؟")
+    is_moving: bool = Field(description="آیا مکان واترمارک بین فریم‌ها تغییر کرده یا متحرک/شناور است؟")
+    detected_name: str = Field(default="", description="نام یا متن واترمارک شناسایی‌شده")
+    box_2d: list[int] = Field(
+        default_factory=list,
+        description="اگر واترمارک کانال هواداری و ثابت است، مختصات آن [ymin, xmin, ymax, xmax] در بازه 0 تا 1000"
+    )
+    api_failed: bool = Field(default=False, description="در صورت شکست کامل ارتباط با جمینای True می‌شود تا ویدیو به اشتباه منتشر نشود")
+
+
+class DuplicateCheckResult(BaseModel):
+    is_duplicate: bool = Field(description="آیا موضوع و اصل خبر جدید قبلاً در لیست اخبار منتشرشده ۲۴ ساعت اخیر آمده است؟")
+    reason: str = Field(default="", description="توضیح کوتاه فارسی درباره علت تکراری بودن یا جدید بودن خبر")
+
+
+# ==========================================
+# ۲. توابع کمکی اعتبارسنجی مختصات و فایل
+# ==========================================
+
+def _sanitize_box_2d(raw_box: list[int] | None) -> list[int]:
+    """
+    اعتبارسنجی و قفل کردن مختصات [ymin, xmin, ymax, xmax] در بازه استاندارد 0 تا 1000
+    برای جلوگیری از کرش در کتابخانه‌های Pillow و FFmpeg.
+    """
+    if not raw_box or len(raw_box) != 4:
+        return []
+    try:
+        ymin, xmin, ymax, xmax = [max(0, min(1000, int(v))) for v in raw_box]
+        if ymin >= ymax or xmin >= xmax:
+            return []
+        return [ymin, xmin, ymax, xmax]
+    except (ValueError, TypeError):
+        return []
+
+
+def _guess_mime_type(file_path: Path) -> str:
+    ext = file_path.suffix.lower()
+    if ext == ".png":
+        return "image/png"
+    if ext == ".webp":
+        return "image/webp"
+    return "image/jpeg"
+
+
+# ==========================================
+# ۳. مدیریت چرخش کلیدهای جمینای و تلاش مجدد
+# ==========================================
+
+class GeminiManager:
+    def __init__(self, api_keys: list[str], model_name: str) -> None:
+        self.api_keys = api_keys
+        self.model_name = model_name
+        self._current_index = 0
+        self._clients = [genai.Client(api_key=key) for key in api_keys]
+
+    def _get_client(self) -> tuple[int, genai.Client]:
+        idx = self._current_index % len(self._clients)
+        return idx, self._clients[idx]
+
+    def _rotate_key(self) -> None:
+        if len(self._clients) > 1:
+            self._current_index = (self._current_index + 1) % len(self._clients)
+            logger.warning(f"چرخش کلید Gemini API به کلید شماره {self._current_index + 1}")
+
+    async def _generate_structured(self, contents: list, schema: type[BaseModel]):
+        """
+        ارسال درخواست به جمینای با ۷ بار تلاش مجدد، وقفه ۵ ثانیه‌ای بین تلاش‌ها
+        و چرخش خودکار روی کلیدهای API هنگام بروز هرگونه خطا.
+        """
+        last_error: Exception | None = None
+
+        for attempt in range(1, MAX_RETRY_ATTEMPTS + 1):
+            idx, client = self._get_client()
+            try:
+                response = await client.aio.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                        temperature=0.1,
+                    ),
+                )
+                if response and response.text:
+                    data = json.loads(response.text)
+                    return schema.model_validate(data)
+                raise ValueError("پاسخ خالی از Gemini دریافت شد.")
+            except Exception as e:
+                last_error = e
+                logger.warning(
+                    f"خطا در کلید شماره {idx + 1} جمینای "
+                    f"(تلاش {attempt}/{MAX_RETRY_ATTEMPTS}): {e}"
+                )
+                if attempt < MAX_RETRY_ATTEMPTS:
+                    self._rotate_key()
+                    logger.info(f"صبر به مدت {RETRY_DELAY_SECONDS:.0f} ثانیه قبل از تلاش مجدد...")
+                    await asyncio.sleep(RETRY_DELAY_SECONDS)
+
+        raise RuntimeError(
+            f"پس از {MAX_RETRY_ATTEMPTS} بار تلاش، درخواست Gemini API ناموفق ماند. آخرین خطا: {last_error}"
+        )
+
+
+# ساخت یک نمونه سراسری برای استفاده در کل پروژه
+_gemini = GeminiManager(api_keys=GEMINI_API_KEYS, model_name=GEMINI_MODEL_NAME)
+
+
+# ==========================================
+# ۴. توابع اصلی سرویس هوش مصنوعی
+# ==========================================
+
+async def analyze_image_watermark(image_path: Path) -> ImageWatermarkResult:
+    """
+    بررسی تصویر برای تشخیص واترمارک، تفکیک خبرگزاری‌های رسمی و استخراج مختصات کادر.
+    """
+    if not image_path.exists():
+        logger.error(f"فایل تصویر برای بررسی واترمارک یافت نشد: {image_path}")
+        return ImageWatermarkResult(has_watermark=False, is_official_agency=False, api_failed=True)
+
+    agencies_str = "، ".join(ALLOWED_NEWS_AGENCIES)
+    prompt = f"""
+تصویر ارسالی را با دقت بررسی کن تا ببینی آیا روی آن واترمارک، لوگوی کانال تلگرامی، آیدی (@...) یا برچسب متنی تبلیغاتی درج شده است یا خیر.
+
+قوانین مهم:
+1. خبرگزاری‌های رسمی، رسانه‌های معتبر ورزشی و باشگاه پرسپولیس مجاز هستند و نباید پوشانده شوند. لیست منابع مجاز:
+[{agencies_str}]
+2. اگر واترمارک متعلق به یکی از خبرگزاری‌های رسمی بالا یا لوگوهای رسمی تلویزیون/فدراسیون/باشگاه پرسپولیس است، مقدار is_official_agency را true بگذار و box_2d را خالی برگردان.
+3. اگر واترمارک یا آیدی متعلق به یک کانال هواداری یا پیج غیررسمی است، مقدار has_watermark را true و is_official_agency را false بگذار و مختصات دقیق کادر دور آن واترمارک را در فیلد box_2d به صورت [ymin, xmin, ymax, xmax] در بازه 0 تا 1000 مشخص کن (کادر کمی حاشیه امن داشته باشد تا تمام متن/لوگوی رقیب را بپوشاند).
+4. اگر هیچ واترمارکی روی عکس نیست، has_watermark را false بگذار.
+""".strip()
+
+    try:
+        image_bytes = await asyncio.to_thread(image_path.read_bytes)
+        image_part = types.Part.from_bytes(data=image_bytes, mime_type=_guess_mime_type(image_path))
+
+        result: ImageWatermarkResult = await _gemini._generate_structured(
+            contents=[image_part, prompt],
+            schema=ImageWatermarkResult,
+        )
+        result.box_2d = _sanitize_box_2d(result.box_2d)
+        result.api_failed = False
+        return result
+    except Exception as e:
+        logger.error(f"شکست نهایی در تحلیل واترمارک تصویر {image_path.name}: {e}")
+        return ImageWatermarkResult(has_watermark=False, is_official_agency=False, api_failed=True)
+
+
+async def analyze_video_frames_watermark(frame_paths: list[Path]) -> VideoWatermarkResult:
+    """
+    بررسی ۳ فریم از ابتدا، وسط و انتهای ویدیو برای تشخیص واترمارک کانال هواداری و ثابت یا متحرک بودن آن.
+    """
+    valid_frames = [fp for fp in frame_paths if fp.exists()]
+    if not valid_frames:
+        logger.error("هیچ فریم معتبری برای تحلیل واترمارک ویدیو وجود ندارد.")
+        return VideoWatermarkResult(
+            has_fan_watermark=False, is_official_agency=False, is_moving=False, api_failed=True
+        )
+
+    agencies_str = "، ".join(ALLOWED_NEWS_AGENCIES)
+    prompt = f"""
+این تصاویر، فریم‌های متوالی (ابتدا، وسط و انتها) از یک ویدیوی ورزشی هستند. آن‌ها را با هم مقایسه کن:
+
+قوانین مهم:
+1. خبرگزاری‌های رسمی، شبکه‌های تلویزیونی (مثل شبکه ۳، ورزش) و منابع مجاز زیر مجاز هستند:
+[{agencies_str}]
+اگر فقط لوگوی این منابع رسمی دیده می‌شود، has_fan_watermark را false و is_official_agency را true بگذار.
+2. اگر واترمارک یا آیدی متعلق به یک کانال هواداری/غیررسمی روی ویدیو است:
+   - بررسی کن که آیا جای این واترمارک در فریم‌ها جابه‌جا شده، شناور است یا تغییر شکل می‌دهد؟ اگر بله، is_moving را true بگذار.
+   - اگر جای واترمارک کانال هواداری در تمام فریم‌ها کاملاً ثابت و در یک نقطه است، is_moving را false بگذار و مختصات دقیق آن را در box_2d به صورت [ymin, xmin, ymax, xmax] در بازه 0 تا 1000 برگردان.
+3. اگر هیچ واترمارک غیررسمی وجود ندارد، has_fan_watermark را false بگذار.
+""".strip()
+
+    try:
+        contents: list = []
+        for fp in valid_frames:
+            frame_bytes = await asyncio.to_thread(fp.read_bytes)
+            contents.append(types.Part.from_bytes(data=frame_bytes, mime_type=_guess_mime_type(fp)))
+        contents.append(prompt)
+
+        result: VideoWatermarkResult = await _gemini._generate_structured(
+            contents=contents,
+            schema=VideoWatermarkResult,
+        )
+        result.box_2d = _sanitize_box_2d(result.box_2d)
+        result.api_failed = False
+        return result
+    except Exception as e:
+        logger.error(f"شکست نهایی در تحلیل واترمارک فریم‌های ویدیو: {e}")
+        return VideoWatermarkResult(
+            has_fan_watermark=False, is_official_agency=False, is_moving=False, api_failed=True
+        )
+
+
+async def check_duplicate_news(new_text: str, recent_records: list[dict]) -> DuplicateCheckResult:
+    """
+    مقایسه معنایی خبر جدید با لیست خبرهای منتشرشده در ۲۴ ساعت اخیر برای جلوگیری از انتشار خبر تکراری.
+    """
+    if not new_text or len(new_text.strip()) < 15 or not recent_records:
+        return DuplicateCheckResult(is_duplicate=False, reason="متن کوتاه یا تاریخچه خالی")
+
+    history_lines: list[str] = []
+    for idx, rec in enumerate(recent_records, start=1):
+        summary = (rec.get("text_summary") or "").strip()
+        if summary:
+            history_lines.append(f"{idx}. {summary}")
+
+    if not history_lines:
+        return DuplicateCheckResult(is_duplicate=False, reason="تاریخچه متنی خالی")
+
+    history_block = "\n".join(history_lines)
+    prompt = f"""
+تو سردبیر هوشمند یک کانال خبری باشگاه پرسپولیس هستی.
+خبر جدید زیر را با لیست خبرهای منتشرشده ۲۴ ساعت گذشته مقایسه کن و بگو آیا اصل و محتوای این خبر قبلاً منتشر شده است یا خیر.
+
+نکات مهم:
+- اگر کانال مبدا متن خبر را با جملات متفاوت بازنویسی کرده ولی موضوع، نقل‌قول، مصدومیت، نتیجه بازی یا بیانیه دقیقاً همان خبر قبلی است، مقدار is_duplicate را true بگذار.
+- اگر خبر حاوی جزئیات تازه، آمار جدید یا تحول جدیدی در ادامه یک ماجرا است، تکراری نیست (is_duplicate = false).
+
+لیست خبرهای منتشرشده ۲۴ ساعت اخیر:
+{history_block}
+
+خبر جدید برای بررسی:
+\"\"\"{new_text}\"\"\"
+""".strip()
+
+    try:
+        result: DuplicateCheckResult = await _gemini._generate_structured(
+            contents=[prompt],
+            schema=DuplicateCheckResult,
+        )
+        return result
+    except Exception as e:
+        logger.error(f"شکست نهایی در بررسی تکراری بودن متن با جمینای: {e}")
+        return DuplicateCheckResult(is_duplicate=False, reason="خطا در ارتباط با هوش مصنوعی")
+
+    
