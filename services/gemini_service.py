@@ -6,9 +6,9 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 from config.settings import (
+    ALLOWED_NEWS_AGENCIES,
     GEMINI_API_KEYS,
     GEMINI_MODEL_NAME,
-    ALLOWED_NEWS_AGENCIES,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,31 @@ class VideoWatermarkResult(BaseModel):
 class DuplicateCheckResult(BaseModel):
     is_duplicate: bool = Field(description="آیا موضوع و اصل خبر جدید قبلاً در لیست اخبار منتشرشده ۲۴ ساعت اخیر آمده است؟")
     reason: str = Field(default="", description="توضیح کوتاه فارسی درباره علت تکراری بودن یا جدید بودن خبر")
+
+
+class TextProcessingResult(BaseModel):
+    is_advertisement: bool = Field(
+        description="آیا این پست یک تبلیغ تجاری، تبادل کانال، معرفی محصول/خدمات یا محتوای غیرمرتبط با اخبار ورزشی و فوتبال است؟ (اطلاعیه خرید بلیت بازی‌های پرسپولیس تبلیغ نیست)"
+    )
+    ad_reason: str = Field(
+        default="",
+        description="در صورت تبلیغاتی بودن، دلیل کوتاه فارسی (مثلاً: تبلیغ فروشگاه یا تبادل کانال)"
+    )
+    is_duplicate: bool = Field(
+        description="آیا اصل خبر جدید قبلاً در لیست ۴۰ خبر اخیر منتشرشده آمده است؟ (اگر تبلیغ است false بگذار)"
+    )
+    duplicate_reason: str = Field(
+        default="",
+        description="در صورت تکراری بودن، توضیح کوتاه فارسی درباره اینکه کدام خبر قبلی مشابه این است"
+    )
+    rewritten_text: str = Field(
+        default="",
+        description="فقط متن نهایی بازنویسی‌شده با لحن خبری، رسمی و حرفه‌ای بدون هیچ مقدمه یا توضیح اضافه"
+    )
+    api_failed: bool = Field(
+        default=False,
+        description="در صورت شکست کامل ارتباط با جمینای True می‌شود تا متن خام و ویرایش‌نشده منتشر نشود"
+    )
 
 
 # ==========================================
@@ -99,7 +124,12 @@ class GeminiManager:
             self._current_index = (self._current_index + 1) % len(self._clients)
             logger.warning(f"چرخش کلید Gemini API به کلید شماره {self._current_index + 1}")
 
-    async def _generate_structured(self, contents: list, schema: type[BaseModel]):
+    async def _generate_structured(
+        self,
+        contents: list,
+        schema: type[BaseModel],
+        temperature: float = 0.1,
+    ):
         """
         ارسال درخواست به جمینای با ۷ بار تلاش مجدد، وقفه ۵ ثانیه‌ای بین تلاش‌ها
         و چرخش خودکار روی کلیدهای API هنگام بروز هرگونه خطا.
@@ -115,7 +145,7 @@ class GeminiManager:
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=schema,
-                        temperature=0.1,
+                        temperature=temperature,
                     ),
                 )
                 if response and response.text:
@@ -173,6 +203,7 @@ async def analyze_image_watermark(image_path: Path) -> ImageWatermarkResult:
         result: ImageWatermarkResult = await _gemini._generate_structured(
             contents=[image_part, prompt],
             schema=ImageWatermarkResult,
+            temperature=0.1,
         )
         result.box_2d = _sanitize_box_2d(result.box_2d)
         result.api_failed = False
@@ -217,6 +248,7 @@ async def analyze_video_frames_watermark(frame_paths: list[Path]) -> VideoWaterm
         result: VideoWatermarkResult = await _gemini._generate_structured(
             contents=contents,
             schema=VideoWatermarkResult,
+            temperature=0.1,
         )
         result.box_2d = _sanitize_box_2d(result.box_2d)
         result.api_failed = False
@@ -228,12 +260,21 @@ async def analyze_video_frames_watermark(frame_paths: list[Path]) -> VideoWaterm
         )
 
 
-async def check_duplicate_news(new_text: str, recent_records: list[dict]) -> DuplicateCheckResult:
+async def process_post_text_with_ai(new_text: str, recent_records: list[dict]) -> TextProcessingResult:
     """
-    مقایسه معنایی خبر جدید با لیست خبرهای منتشرشده در ۲۴ ساعت اخیر برای جلوگیری از انتشار خبر تکراری.
+    پردازش یکپارچه متن پست با جمینای در یک تماس واحد:
+    ۱. تشخیص پست‌های تبلیغاتی یا غیرورزشی (با استثنا کردن خرید بلیت بازی‌های پرسپولیس)
+    ۲. مقایسه معنایی با ۴۰ خبر اخیر برای جلوگیری از انتشار تکراری
+    ۳. بازنویسی حرفه‌ای و رسمی‌تر کردن لحن کپشن با حفظ کامل محتوا و بار انتقادی
     """
-    if not new_text or len(new_text.strip()) < 15 or not recent_records:
-        return DuplicateCheckResult(is_duplicate=False, reason="متن کوتاه یا تاریخچه خالی")
+    clean_input = (new_text or "").strip()
+    if not clean_input:
+        return TextProcessingResult(
+            is_advertisement=False,
+            is_duplicate=False,
+            rewritten_text="",
+            api_failed=False,
+        )
 
     history_lines: list[str] = []
     for idx, rec in enumerate(recent_records, start=1):
@@ -241,33 +282,64 @@ async def check_duplicate_news(new_text: str, recent_records: list[dict]) -> Dup
         if summary:
             history_lines.append(f"{idx}. {summary}")
 
-    if not history_lines:
-        return DuplicateCheckResult(is_duplicate=False, reason="تاریخچه متنی خالی")
+    history_block = "\n".join(history_lines) if history_lines else "هنوز خبری ثبت نشده است."
 
-    history_block = "\n".join(history_lines)
     prompt = f"""
-تو سردبیر هوشمند یک کانال خبری باشگاه پرسپولیس هستی.
-خبر جدید زیر را با لیست خبرهای منتشرشده ۲۴ ساعت گذشته مقایسه کن و بگو آیا اصل و محتوای این خبر قبلاً منتشر شده است یا خیر.
+تو سردبیر ارشد و حرفه‌ای یک کانال خبری رسمی و معتبر درباره باشگاه پرسپولیس و فوتبال ایران هستی.
+پست ورودی زیر را بررسی کن و دقیقاً بر اساس ۳ مرحله زیر عمل کن:
 
-نکات مهم:
-- اگر کانال مبدا متن خبر را با جملات متفاوت بازنویسی کرده ولی موضوع، نقل‌قول، مصدومیت، نتیجه بازی یا بیانیه دقیقاً همان خبر قبلی است، مقدار is_duplicate را true بگذار.
-- اگر خبر حاوی جزئیات تازه، آمار جدید یا تحول جدیدی در ادامه یک ماجرا است، تکراری نیست (is_duplicate = false).
+### مرحله ۱: تشخیص تبلیغات (is_advertisement)
+- بررسی کن آیا این پست یک تبلیغ تجاری، تبادل کانال، معرفی اپلیکیشن/فروشگاه/ارز دیجیتال/شرط‌بندی/وام، یا محتوای کاملاً غیرمرتبط با فوتبال و ورزش است؟
+- **استثناهای بسیار مهم (این موارد تبلیغ نیستند و باید منتشر شوند):**
+  1. اطلاعیه‌های فروش بلیت مسابقات پرسپولیس و لینک سامانه‌های رسمی بلیت‌فروشی فوتبال (مثل footballeticket.ir، gishe3 و...).
+  2. اطلاعیه‌های رسمی باشگاه پرسپولیس یا اسپانسر رسمی باشگاه درباره تیم و هواداران.
+- اگر پست تبلیغاتی بود، مقدار is_advertisement را true بگذار، دلیل آن را در ad_reason بنویس و مراحل بعدی را انجام نده.
 
-لیست خبرهای منتشرشده ۲۴ ساعت اخیر:
-{history_block}
+### مرحله ۲: بررسی تکراری بودن با ۴۰ خبر اخیر (is_duplicate)
+- اگر پست تبلیغاتی نیست، آن را با لیست خبرهای منتشرشده اخیر مقایسه کن:
+[{history_block}]
+- اگر اصل خبر، نقل‌قول، مصدومیت، حکم یا اتفاق مطرح‌شده قبلاً در لیست بالا آمده است (حتی با کلمات متفاوت)، مقدار is_duplicate را true بگذار و علت را در duplicate_reason بنویس.
+- اگر خبر جدید است یا جزئیات/آمار تازه‌ای دارد، is_duplicate را false بگذار.
 
-خبر جدید برای بررسی:
-\"\"\"{new_text}\"\"\"
+### مرحله ۳: بازنویسی حرفه‌ای و رسمی‌تر کردن لحن (rewritten_text)
+- اگر پست نه تبلیغ است و نه تکراری، متن آن را به زبان فارسی روان، خبری، رسمی و اختصاصی بازنویسی کن تا به هیچ وجه شبیه متن کپی‌شده از کانال مبدا نباشد:
+  1. اصل خبر، اسامی، اعداد، آمار، زمان‌ها، نقل‌قول‌ها و **لینک‌های رسمی خرید بلیت بازی‌ها (در صورت وجود)** را دقیقاً حفظ کن و هیچ اطلاعاتی از خودت اضافه نکن.
+  2. اگر متن اصلی لحن انتقادی، گلایه یا نارضایتی نسبت به عملکرد یک بازیکن، مربی یا مدیر دارد، **حتماً همان موضع و بار انتقادی را حفظ کن**، اما الفاظ رکیک، توهین‌های خیابانی یا لحن بسیار عامیانه را به نقدی صریح، محترمانه و رسانه‌ای تبدیل کن.
+  3. جمله‌بندی و ساختار پاراگراف‌ها را طوری تغییر بده که متن کاملاً تازه و اختصاصی به نظر برسد.
+  4. هیچ آیدی کانال (@...)، لینک کانال تلگرامی یا امضایی در متن بازنویسی‌شده قرار نده.
+  5. **بسیار مهم:** در خروجی rewritten_text فقط و فقط خودِ متن نهایی خبر را بنویس و از نوشتن عباراتی مثل «متن بازنویسی‌شده:» در ابتدای آن خودداری کن.
+
+متن پست ورودی:
+\"\"\"{clean_input}\"\"\"
 """.strip()
 
     try:
-        result: DuplicateCheckResult = await _gemini._generate_structured(
+        result: TextProcessingResult = await _gemini._generate_structured(
             contents=[prompt],
-            schema=DuplicateCheckResult,
+            schema=TextProcessingResult,
+            temperature=0.35,
         )
+        if not result.is_advertisement and not result.is_duplicate and not result.rewritten_text.strip():
+            result.rewritten_text = clean_input
+        result.api_failed = False
         return result
     except Exception as e:
-        logger.error(f"شکست نهایی در بررسی تکراری بودن متن با جمینای: {e}")
-        return DuplicateCheckResult(is_duplicate=False, reason="خطا در ارتباط با هوش مصنوعی")
+        logger.error(f"شکست نهایی در پردازش متنی پست با جمینای: {e}")
+        return TextProcessingResult(
+            is_advertisement=False,
+            is_duplicate=False,
+            rewritten_text="",
+            api_failed=True,
+        )
 
-    
+
+async def check_duplicate_news(new_text: str, recent_records: list[dict]) -> DuplicateCheckResult:
+    """
+    تابع سازگار قبلی برای مقایسه معنایی خبر جدید با لیست خبرهای منتشرشده اخیر.
+    """
+    res = await process_post_text_with_ai(new_text=new_text, recent_records=recent_records)
+    return DuplicateCheckResult(
+        is_duplicate=res.is_duplicate,
+        reason=res.duplicate_reason,
+    )
+

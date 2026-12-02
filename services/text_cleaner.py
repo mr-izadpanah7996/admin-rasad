@@ -1,6 +1,11 @@
 import logging
 import re
-from config.settings import TARGET_CHANNEL_USERNAME, CHANNEL_SIGNATURE
+from config.settings import (
+    AD_BLOCK_KEYWORDS,
+    ALLOWED_NEWS_AGENCIES,
+    CHANNEL_SIGNATURE,
+    TARGET_CHANNEL_USERNAME,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +21,20 @@ _MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z][A-Za-z0-9_]{3,31}(?![
 _TG_LINK_PATTERN = re.compile(
     r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[^\s\)\]\}<>\"']+",
     re.IGNORECASE,
+)
+
+# الگوی شناسایی لینک‌های وب (http / https)
+_WEB_URL_PATTERN = re.compile(r"https?://[^\s\)\]\}<>\"']+", re.IGNORECASE)
+
+# الگوی شناسایی لینک ربات‌های تبلیغاتی/کلیکی تلگرام (?start= یا ?startapp=)
+_TG_BOT_REF_PATTERN = re.compile(
+    r"(?:t\.me|telegram\.me|telegram\.dog)/[A-Za-z0-9_]+bot\?(?:start|startapp)=",
+    re.IGNORECASE,
+)
+
+# الگوی شناسایی شماره موبایل ایران یا شماره کارت بانکی در پست‌های تبلیغاتی
+_PHONE_OR_CARD_PATTERN = re.compile(
+    r"(?:\b09\d{9}\b|\b\+989\d{9}\b|\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b)"
 )
 
 # کاراکترها و ایموجی‌های تزئینی که دقیقاً قبل از یک آیدی/لینک حذف‌شده جا می‌مانند
@@ -38,11 +57,55 @@ def _normalize_hidden_chars(text: str) -> str:
     return text
 
 
+def is_obvious_advertisement(raw_text: str | None) -> tuple[bool, str]:
+    """
+    تشخیص سریع و قطعی پست‌های تبلیغاتی بدون مصرف سهمیه هوش مصنوعی.
+    خروجی: (آیا_تبلیغ_است, دلیل_تشخیص)
+    """
+    if not raw_text or not raw_text.strip():
+        return False, ""
+
+    normalized = _normalize_hidden_chars(raw_text)
+    lowered = normalized.lower()
+
+    # ۱. بررسی کلیدواژه‌های قطعی تبلیغاتی
+    for kw in AD_BLOCK_KEYWORDS:
+        if kw.lower() in lowered:
+            return True, f"وجود عبارت تبلیغاتی «{kw}»"
+
+    # ۲. بررسی شماره موبایل یا شماره کارت بانکی در متن
+    if _PHONE_OR_CARD_PATTERN.search(normalized):
+        return True, "وجود شماره تماس یا شماره کارت تبلیغاتی"
+
+    # ۳. بررسی لینک ربات‌های تبلیغاتی/رفرال تلگرام
+    if _TG_BOT_REF_PATTERN.search(normalized):
+        return True, "وجود لینک ربات تبلیغاتی تلگرام"
+
+    # ۴. بررسی وجود بیش از ۲ یوزرنیم متفاوت در متن (نشانه تبادل لیستی یا تبلیغ گسترده)
+    mentions = {m.lower() for m in _MENTION_PATTERN.findall(normalized)}
+    mentions.discard(TARGET_CHANNEL_USERNAME.lower())
+    if len(mentions) >= 3:
+        return True, f"تبادل یا تبلیغ چندکاناله ({len(mentions)} آیدی مختلف)"
+
+    # ۵. بررسی لینک‌های وب خارجی (به جز لینک‌های تلگرام و سایت‌های خبری رسمی مجاز)
+    web_urls = _WEB_URL_PATTERN.findall(normalized)
+    target_slug = TARGET_CHANNEL_USERNAME.lower().lstrip("@")
+    for url in web_urls:
+        u_low = url.lower()
+        if any(dom in u_low for dom in ("t.me/", "telegram.me/", "telegram.dog/", target_slug)):
+            continue
+        if any(agency.lower() in u_low for agency in ALLOWED_NEWS_AGENCIES if agency.isascii()):
+            continue
+        return True, "وجود لینک وب خارجی تبلیغاتی"
+
+    return False, ""
+
+
 def clean_and_sign_text(raw_text: str | None, is_caption: bool = False) -> str:
     """
     پاک‌سازی کامل متن یا کپشن از آیدی‌ها و لینک‌های کانال‌های دیگر و درج امضای کانال مقصد.
 
-    :param raw_text: متن یا کپشن خام دریافت‌شده از کانال مبدا
+    :param raw_text: متن یا کپشن خام (یا بازنویسی‌شده توسط هوش مصنوعی)
     :param is_caption: اگر True باشد، محدودیت ۱۰۲۴ کاراکتر تلگرام برای کپشن رسانه اعمال می‌شود
     :return: متن تمیز و آماده انتشار با امضای 🔴 @rasad_perspolis
     """
@@ -112,7 +175,7 @@ def clean_and_sign_text(raw_text: str | None, is_caption: bool = False) -> str:
     max_len = 1024 if is_caption else 4096
     if len(final_text) > max_len:
         reserve = len(CHANNEL_SIGNATURE) + 6  # فضا برای "...\n\n🔴 @rasad_perspolis"
-        allowed_body_len = max_len - reserve
+        allowed_body_len = max(10, max_len - reserve)
         cut_part = body[:allowed_body_len]
         if " " in cut_part:
             cut_part = cut_part.rsplit(" ", 1)[0]
@@ -122,7 +185,7 @@ def clean_and_sign_text(raw_text: str | None, is_caption: bool = False) -> str:
     return final_text
 
 
-def extract_clean_summary(raw_text: str | None, max_chars: int = 300) -> str:
+def extract_clean_summary(raw_text: str | None, max_chars: int = 350) -> str:
     """
     استخراج خلاصه متن خالص (بدون آیدی، لینک و کاراکترهای مخفی) برای مقایسه خبرهای تکراری.
     """

@@ -2,10 +2,10 @@ import aiosqlite
 from config.settings import (
     DB_PATH,
     OWNER_ID,
+    RECENT_NEWS_CHECK_LIMIT,
     STAGING_GROUP_ID,
     TARGET_CHANNEL_ID,
     TARGET_CHANNEL_USERNAME,
-    RECENT_NEWS_CHECK_LIMIT,
 )
 
 
@@ -285,14 +285,16 @@ async def add_published_record(text_summary: str | None, media_phash: str | None
 
 
 async def get_recent_published_records(limit: int = RECENT_NEWS_CHECK_LIMIT) -> list[dict]:
-    """دریافت آخرین پست‌های منتشرشده در ۲۴ ساعت اخیر برای بررسی تکراری نبودن."""
+    """دریافت ۴۰ خبر متنی اخیر منتشرشده در ۲۴ ساعت گذشته برای مقایسه ضدتکرار."""
     db = await _connect()
     try:
         db.row_factory = aiosqlite.Row
         async with db.execute("""
             SELECT id, text_summary, media_phash, created_at
             FROM published_history
-            WHERE created_at >= datetime('now', '-24 hours')
+            WHERE text_summary IS NOT NULL
+              AND text_summary != ''
+              AND created_at >= datetime('now', '-24 hours')
             ORDER BY id DESC
             LIMIT ?;
         """, (limit,)) as cursor:
@@ -302,8 +304,8 @@ async def get_recent_published_records(limit: int = RECENT_NEWS_CHECK_LIMIT) -> 
         await db.close()
 
 
-async def get_recent_media_phashes() -> list[str]:
-    """دریافت تمام اثر انگشت‌های تصویری ثبت‌شده در ۲۴ ساعت اخیر."""
+async def get_recent_media_phashes(limit: int = RECENT_NEWS_CHECK_LIMIT) -> list[str]:
+    """دریافت اثر انگشت‌های تصویری اخیر ثبت‌شده در ۲۴ ساعت گذشته."""
     db = await _connect()
     try:
         async with db.execute("""
@@ -311,8 +313,10 @@ async def get_recent_media_phashes() -> list[str]:
             FROM published_history
             WHERE media_phash IS NOT NULL
               AND media_phash != ''
-              AND created_at >= datetime('now', '-24 hours');
-        """) as cursor:
+              AND created_at >= datetime('now', '-24 hours')
+            ORDER BY id DESC
+            LIMIT ?;
+        """, (limit * 2,)) as cursor:
             rows = await cursor.fetchall()
             return [row[0] for row in rows]
     finally:
@@ -326,6 +330,7 @@ async def log_daily_stat(event_type: str) -> None:
     - 'duplicate_blocked': رد شده به دلیل تکراری بودن
     - 'animated_wm_blocked': رد شده به دلیل واترمارک متحرک
     - 'wm_replaced': واترمارک کانال هواداری جایگزین شد
+    - 'ad_blocked': رد شده به دلیل تبلیغاتی بودن
     """
     db = await _connect()
     try:
@@ -342,6 +347,7 @@ async def get_24h_stats() -> dict[str, int]:
         "duplicate_blocked": 0,
         "animated_wm_blocked": 0,
         "wm_replaced": 0,
+        "ad_blocked": 0,
     }
     db = await _connect()
     try:

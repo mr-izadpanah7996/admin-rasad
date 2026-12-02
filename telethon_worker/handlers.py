@@ -1,6 +1,8 @@
 import asyncio
+import html
 import logging
 import random
+import re
 import uuid
 from pathlib import Path
 from telethon import events
@@ -11,9 +13,13 @@ from telethon.tl.types import (
     InputMediaUploadedDocument,
     InputMediaUploadedPhoto,
     InputSingleMedia,
+    KeyboardButtonUrl,
     Message,
+    ReplyInlineMarkup,
 )
 from config.settings import (
+    ALLOWED_NEWS_AGENCIES,
+    RECENT_NEWS_CHECK_LIMIT,
     STAGING_GROUP_ID,
     TARGET_CHANNEL_ID,
     TEMP_DIR,
@@ -30,7 +36,7 @@ from database.db import (
 from services.gemini_service import (
     analyze_image_watermark,
     analyze_video_frames_watermark,
-    check_duplicate_news,
+    process_post_text_with_ai,
 )
 from services.media_processor import (
     _get_video_info,
@@ -41,13 +47,20 @@ from services.media_processor import (
     replace_image_watermark,
     replace_video_watermark,
 )
-from services.text_cleaner import clean_and_sign_text, extract_clean_summary
+from services.text_cleaner import (
+    _MENTION_PATTERN,
+    _TG_LINK_PATTERN,
+    _normalize_hidden_chars,
+    clean_and_sign_text,
+    extract_clean_summary,
+    is_obvious_advertisement,
+)
 from telethon_worker.client import telethon_client
 
 logger = logging.getLogger(__name__)
 
-# محدودسازی پردازش هم‌زمان به حداکثر ۲ پست برای جلوگیری از فشار روی RAM و FFmpeg
-_PROCESSING_SEMAPHORE = asyncio.Semaphore(2)
+# پردازش نوبتی پست‌ها برای جلوگیری از Race Condition در ضدتکرار و حفظ منابع سرور
+_PROCESSING_SEMAPHORE = asyncio.Semaphore(1)
 
 
 def _is_video_message(msg: Message) -> bool:
@@ -73,6 +86,22 @@ def _is_photo_message(msg: Message) -> bool:
     return False
 
 
+def _has_promotional_inline_buttons(ordered_messages: list[Message]) -> tuple[bool, str]:
+    """بررسی دکمه‌های شیشه‌ای زیر پست برای شناسایی بنرهای تبلیغاتی لینک‌دار (به جز خرید بلیت)."""
+    allowed_domains = tuple(a.lower() for a in ALLOWED_NEWS_AGENCIES if a.isascii())
+    for msg in ordered_messages:
+        markup = getattr(msg, "reply_markup", None)
+        if isinstance(markup, ReplyInlineMarkup):
+            for row in markup.rows:
+                for btn in row.buttons:
+                    if isinstance(btn, KeyboardButtonUrl) and btn.url:
+                        u_low = btn.url.lower()
+                        if any(dom in u_low for dom in allowed_domains):
+                            continue
+                        return True, f"وجود دکمه شیشه‌ای تبلیغاتی ({btn.text})"
+    return False, ""
+
+
 def _extract_combined_raw_text(ordered_messages: list[Message]) -> str:
     """استخراج و ترکیب هوشمند متن از تمام پیام‌ها/اسلایدهای یک پست بدون تکرار."""
     parts: list[str] = []
@@ -85,32 +114,82 @@ def _extract_combined_raw_text(ordered_messages: list[Message]) -> str:
     return "\n\n".join(parts)
 
 
-async def _forward_to_staging(messages: list[Message]) -> None:
-    """ارسال نسخه خام پست (تکی یا اسلایدی/آلبومی) به گروه واسط."""
+def _prepare_full_text_for_ai(raw_text: str) -> str:
+    """
+    پاک‌سازی آیدی‌ها و لینک‌های کانال مبدا از کل متن بدون برش کاراکترها،
+    تا هوش مصنوعی کل خبر را کامل دریافت و بازنویسی کند.
+    """
+    if not raw_text:
+        return ""
+    text = _normalize_hidden_chars(raw_text)
+    text = _TG_LINK_PATTERN.sub("", text)
+    text = _MENTION_PATTERN.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text
+
+
+async def _forward_to_staging(messages: list[Message]) -> int | None:
+    """
+    ارسال نسخه خام پست (تکی یا اسلایدی/آلبومی) به گروه واسط
+    و برگرداندن شناسه پیام فورواردشده برای ارسال گزارش وضعیت در پاسخ به آن.
+    """
     try:
         norm_staging = normalize_channel_id(STAGING_GROUP_ID)
         ordered_msgs = sorted(messages, key=lambda m: m.id)
-        await telethon_client.forward_messages(
+        forwarded = await telethon_client.forward_messages(
             entity=norm_staging,
             messages=[m.id for m in ordered_msgs],
             from_peer=ordered_msgs[0].peer_id,
         )
+        if isinstance(forwarded, list) and forwarded:
+            return forwarded[0].id
+        if forwarded and hasattr(forwarded, "id"):
+            return forwarded.id
+        return None
     except ChatForwardsRestrictedError:
-        logger.info("کانال مبدا فوروارد مستقیم را قفل کرده است؛ نسخه خام قابل فوروارد به گروه واسط نبود.")
+        logger.info("کانال مبدا فوروارد مستقیم را قفل کرده است؛ ارسال اطلاعیه متنی در گروه واسط.")
+        try:
+            norm_staging = normalize_channel_id(STAGING_GROUP_ID)
+            fallback_msg = await telethon_client.send_message(
+                entity=norm_staging,
+                message="🔒 <i>یک پست جدید از کانال مبدا (دارای محدودیت فوروارد) دریافت شد و در حال بررسی است...</i>",
+                parse_mode="html",
+            )
+            return fallback_msg.id
+        except Exception:
+            return None
     except Exception as e:
         logger.warning(f"خطا در ارسال پست به گروه واسط: {e}")
+        return None
 
 
-async def _process_single_photo(msg: Message) -> tuple[bool, Path | None, str | None, bool, list[Path]]:
+async def _reply_in_staging(reply_to_msg_id: int | None, status_html: str) -> None:
+    """ارسال گزارش زنده نتیجه پردازش در پاسخ (Reply) به پست داخل گروه واسط."""
+    try:
+        norm_staging = normalize_channel_id(STAGING_GROUP_ID)
+        await telethon_client.send_message(
+            entity=norm_staging,
+            message=status_html,
+            reply_to=reply_to_msg_id,
+            parse_mode="html",
+            link_preview=False,
+        )
+    except Exception as e:
+        logger.warning(f"خطا در ارسال گزارش وضعیت به گروه واسط: {e}")
+
+
+async def _process_single_photo(
+    msg: Message,
+) -> tuple[bool, Path | None, str | None, str, str, list[Path]]:
     """
     دانلود و تحلیل یک تصویر.
-    خروجی: (مجاز_به_انتشار, مسیر_فایل_نهایی, مقدار_phash, آیا_واترمارک_جایگزین_شد, لیست_فایل‌های_موقت)
+    خروجی: (مجاز_به_انتشار, مسیر_فایل_نهایی, مقدار_phash, وضعیت_واترمارک, دلیل_رد, لیست_فایل‌های_موقت)
     """
     temp_files: list[Path] = []
     raw_path = TEMP_DIR / f"raw_img_{uuid.uuid4().hex[:10]}.jpg"
     downloaded = await telethon_client.download_media(msg, file=str(raw_path))
     if not downloaded:
-        return False, None, None, False, temp_files
+        return False, None, None, "", "خطا در دانلود تصویر از کانال مبدا", temp_files
 
     dl_path = Path(downloaded)
     temp_files.append(dl_path)
@@ -121,43 +200,50 @@ async def _process_single_photo(msg: Message) -> tuple[bool, Path | None, str | 
     if is_duplicate_phash(phash, existing_phashes):
         logger.info("تصویر تکراری تشخیص داده شد (pHash). پست مسدود شد.")
         await log_daily_stat("duplicate_blocked")
-        return False, None, phash, False, temp_files
+        return False, None, phash, "", f"تصویر تکراری (مشابه {RECENT_NEWS_CHECK_LIMIT} پست اخیر)", temp_files
 
     # ۲. بررسی واترمارک با جمینای
     wm_result = await analyze_image_watermark(dl_path)
     if wm_result.api_failed:
         logger.warning("تحلیل واترمارک تصویر به دلیل خطای API ناموفق بود؛ پست برای ایمنی منتشر نشد.")
-        return False, None, phash, False, temp_files
+        return False, None, phash, "", "خطا در ارتباط با هوش مصنوعی برای بررسی واترمارک تصویر", temp_files
 
     final_path = dl_path
-    wm_replaced = False
+    wm_note = "بدون واترمارک غیررسمی"
 
     if wm_result.has_watermark and not wm_result.is_official_agency:
+        wm_label = wm_result.detected_name or "کانال هواداری"
         if wm_result.box_2d:
-            logger.info(f"واترمارک کانال هواداری شناسایی شد ({wm_result.detected_name})؛ در حال جایگزینی لوگو...")
+            logger.info(f"واترمارک کانال هواداری شناسایی شد ({wm_label})؛ در حال جایگزینی لوگو...")
             replaced_path = await replace_image_watermark(dl_path, wm_result.box_2d)
             if replaced_path != dl_path:
                 temp_files.append(replaced_path)
                 final_path = replaced_path
-                wm_replaced = True
+                wm_note = f"واترمارک «{wm_label}» کاور و با لوگوی کانال جایگزین شد"
                 await log_daily_stat("wm_replaced")
+            else:
+                return False, None, phash, "", f"خطا در کاور کردن واترمارک «{wm_label}»", temp_files
         else:
             logger.warning("واترمارک غیررسمی تشخیص داده شد ولی مختصات دقیق در دسترس نبود؛ انتشار متوقف شد.")
-            return False, None, phash, False, temp_files
+            return False, None, phash, "", f"واترمارک «{wm_label}» قابل کاور نبود", temp_files
+    elif wm_result.is_official_agency and wm_result.detected_name:
+        wm_note = f"دارای واترمارک رسمی مجاز ({wm_result.detected_name})"
 
-    return True, final_path, phash, wm_replaced, temp_files
+    return True, final_path, phash, wm_note, "", temp_files
 
 
-async def _process_single_video(msg: Message) -> tuple[bool, Path | None, str | None, bool, list[Path]]:
+async def _process_single_video(
+    msg: Message,
+) -> tuple[bool, Path | None, str | None, str, str, list[Path]]:
     """
     دانلود و تحلیل یک ویدیو (بررسی واترمارک متحرک/ثابت و اثر انگشت فریم).
-    خروجی: (مجاز_به_انتشار, مسیر_فایل_نهایی, مقدار_phash, آیا_واترمارک_جایگزین_شد, لیست_فایل‌های_موقت)
+    خروجی: (مجاز_به_انتشار, مسیر_فایل_نهایی, مقدار_phash, وضعیت_واترمارک, دلیل_رد, لیست_فایل‌های_موقت)
     """
     temp_files: list[Path] = []
     raw_path = TEMP_DIR / f"raw_vid_{uuid.uuid4().hex[:10]}.mp4"
     downloaded = await telethon_client.download_media(msg, file=str(raw_path))
     if not downloaded:
-        return False, None, None, False, temp_files
+        return False, None, None, "", "خطا در دانلود ویدیو از کانال مبدا", temp_files
 
     dl_path = Path(downloaded)
     temp_files.append(dl_path)
@@ -167,7 +253,7 @@ async def _process_single_video(msg: Message) -> tuple[bool, Path | None, str | 
     temp_files.extend(frames)
     if not frames:
         logger.warning("استخراج فریم از ویدیو ناموفق بود؛ انتشار برای ایمنی متوقف شد.")
-        return False, None, None, False, temp_files
+        return False, None, None, "", "خطا در استخراج فریم‌های ویدیو", temp_files
 
     # ۲. محاسبه pHash روی فریم میانی برای تشخیص ویدیوی تکراری
     mid_frame = frames[len(frames) // 2]
@@ -176,31 +262,39 @@ async def _process_single_video(msg: Message) -> tuple[bool, Path | None, str | 
     if is_duplicate_phash(phash, existing_phashes):
         logger.info("ویدیوی تکراری تشخیص داده شد (pHash). پست مسدود شد.")
         await log_daily_stat("duplicate_blocked")
-        return False, None, phash, False, temp_files
+        return False, None, phash, "", f"ویدیوی تکراری (مشابه {RECENT_NEWS_CHECK_LIMIT} پست اخیر)", temp_files
 
     # ۳. بررسی واترمارک ثابت یا متحرک با جمینای
     vid_wm = await analyze_video_frames_watermark(frames)
     if vid_wm.api_failed:
         logger.warning("تحلیل واترمارک ویدیو به دلیل خطای API ناموفق بود؛ انتشار متوقف شد.")
-        return False, None, phash, False, temp_files
+        return False, None, phash, "", "خطا در ارتباط با هوش مصنوعی برای بررسی واترمارک ویدیو", temp_files
+
+    wm_note = "ویدیو بدون واترمارک غیررسمی"
 
     if vid_wm.has_fan_watermark and not vid_wm.is_official_agency:
+        wm_label = vid_wm.detected_name or "کانال هواداری"
         if vid_wm.is_moving:
-            logger.info(f"ویدیو دارای واترمارک متحرک کانال هواداری است ({vid_wm.detected_name})؛ ویدیو مسدود شد.")
+            logger.info(f"ویدیو دارای واترمارک متحرک کانال هواداری است ({wm_label})؛ ویدیو مسدود شد.")
             await log_daily_stat("animated_wm_blocked")
-            return False, None, phash, False, temp_files
+            return False, None, phash, "", f"ویدیو دارای واترمارک متحرک/شناور («{wm_label}») است", temp_files
 
         if vid_wm.box_2d:
-            logger.info(f"واترمارک ثابت کانال هواداری روی ویدیو شناسایی شد ({vid_wm.detected_name})؛ در حال جایگزینی...")
+            logger.info(f"واترمارک ثابت کانال هواداری روی ویدیو شناسایی شد ({wm_label})؛ در حال جایگزینی...")
             replaced_vid = await replace_video_watermark(dl_path, vid_wm.box_2d)
             if replaced_vid != dl_path:
                 temp_files.append(replaced_vid)
                 await log_daily_stat("wm_replaced")
-                return True, replaced_vid, phash, True, temp_files
-        logger.warning("واترمارک غیررسمی روی ویدیو دیده شد ولی مختصات دقیق به دست نیامد؛ انتشار متوقف شد.")
-        return False, None, phash, False, temp_files
+                wm_note = f"واترمارک ثابت ویدیو («{wm_label}») کاور و با لوگوی کانال جایگزین شد"
+                return True, replaced_vid, phash, wm_note, "", temp_files
 
-    return True, dl_path, phash, False, temp_files
+        logger.warning("واترمارک غیررسمی روی ویدیو دیده شد ولی مختصات دقیق به دست نیامد؛ انتشار متوقف شد.")
+        return False, None, phash, "", f"واترمارک ویدیو («{wm_label}») قابل کاور نبود", temp_files
+
+    elif vid_wm.is_official_agency and vid_wm.detected_name:
+        wm_note = f"ویدیو دارای لوگوی رسمی مجاز ({vid_wm.detected_name})"
+
+    return True, dl_path, phash, wm_note, "", temp_files
 
 
 async def _send_slidable_album(target_entity: int, files: list[Path], caption: str) -> None:
@@ -264,33 +358,88 @@ async def _send_slidable_album(target_entity: int, files: list[Path], caption: s
 
 
 async def _handle_post_pipeline(messages: list[Message]) -> None:
-    """خط لوله کامل پردازش و انتشار یک پست (تکی، آلبومی یا اسلایدی)."""
+    """خط لوله کامل پردازش، بازنویسی، فیلتر تبلیغات، کاور واترمارک و گزارش زنده در گروه واسط."""
     async with _PROCESSING_SEMAPHORE:
         all_temp_files: list[Path] = []
+        staged_msg_id: int | None = None
+
         try:
             ordered_messages = sorted(messages, key=lambda m: m.id)
 
-            # ۱. ارسال نسخه خام به گروه واسط
-            await _forward_to_staging(ordered_messages)
+            # ۱. ارسال نسخه خام به گروه واسط و دریافت آیدی پیام برای گزارش زنده
+            staged_msg_id = await _forward_to_staging(ordered_messages)
 
-            # استخراج و ترکیب متن/کپشن اصلی پست از تمام اسلایدها
+            # استخراج متن کامل و خلاصه متن برای مقایسه ضدتکرار
             raw_text = _extract_combined_raw_text(ordered_messages)
+            full_text_for_ai = _prepare_full_text_for_ai(raw_text)
             clean_summary = extract_clean_summary(raw_text)
 
-            # ۲. بررسی تکراری بودن متن خبر با هوش مصنوعی جمینای
-            if clean_summary and len(clean_summary) >= 15:
-                recent_records = await get_recent_published_records()
-                dup_res = await check_duplicate_news(clean_summary, recent_records)
-                if dup_res.is_duplicate:
-                    logger.info(f"خبر متنی تکراری مسدود شد | دلیل: {dup_res.reason}")
-                    await log_daily_stat("duplicate_blocked")
+            # ۲. بررسی دکمه‌های شیشه‌ای تبلیغاتی و کلیدواژه‌های قطعی تبلیغات (بدون مصرف API)
+            has_ad_btn, btn_reason = _has_promotional_inline_buttons(ordered_messages)
+            if has_ad_btn:
+                logger.info(f"پست تبلیغاتی مسدود شد | دلیل: {btn_reason}")
+                await log_daily_stat("ad_blocked")
+                await _reply_in_staging(
+                    staged_msg_id,
+                    f"📢 <b>مسدود شد (تبلیغات):</b> {html.escape(btn_reason)}",
+                )
+                return
+
+            is_ad_fast, fast_ad_reason = is_obvious_advertisement(raw_text)
+            if is_ad_fast:
+                logger.info(f"پست تبلیغاتی مسدود شد | دلیل: {fast_ad_reason}")
+                await log_daily_stat("ad_blocked")
+                await _reply_in_staging(
+                    staged_msg_id,
+                    f"📢 <b>مسدود شد (تبلیغات):</b> {html.escape(fast_ad_reason)}",
+                )
+                return
+
+            # ۳. پردازش هوشمند متن کامل با جمینای (تشخیص تبلیغ + مقایسه با ۴۰ خبر اخیر + بازنویسی لحن)
+            text_for_signing = raw_text
+            text_status_note = "بدون متن"
+
+            if full_text_for_ai:
+                recent_records = await get_recent_published_records(limit=RECENT_NEWS_CHECK_LIMIT)
+                ai_text_res = await process_post_text_with_ai(full_text_for_ai, recent_records)
+
+                if ai_text_res.api_failed:
+                    logger.warning("پردازش متنی جمینای ناموفق بود؛ برای جلوگیری از انتشار متن خام، پست متوقف شد.")
+                    await _reply_in_staging(
+                        staged_msg_id,
+                        "⚠️ <b>متوقف شد:</b> خطا در ارتباط با Gemini API هنگام بررسی و بازنویسی متن.",
+                    )
                     return
 
+                if ai_text_res.is_advertisement:
+                    reason = ai_text_res.ad_reason or "محتوای تبلیغاتی یا غیرمرتبط تشخیص داده شد"
+                    logger.info(f"پست تبلیغاتی توسط هوش مصنوعی مسدود شد | دلیل: {reason}")
+                    await log_daily_stat("ad_blocked")
+                    await _reply_in_staging(
+                        staged_msg_id,
+                        f"📢 <b>مسدود شد (تبلیغات):</b> {html.escape(reason)}",
+                    )
+                    return
+
+                if ai_text_res.is_duplicate:
+                    reason = ai_text_res.duplicate_reason or f"مشابه یکی از {RECENT_NEWS_CHECK_LIMIT} خبر اخیر"
+                    logger.info(f"خبر متنی تکراری مسدود شد | دلیل: {reason}")
+                    await log_daily_stat("duplicate_blocked")
+                    await _reply_in_staging(
+                        staged_msg_id,
+                        f"♻️ <b>مسدود شد (تکراری در {RECENT_NEWS_CHECK_LIMIT} پست اخیر):</b> {html.escape(reason)}",
+                    )
+                    return
+
+                if ai_text_res.rewritten_text.strip():
+                    text_for_signing = ai_text_res.rewritten_text.strip()
+                    text_status_note = "لحن متن رسمی و بازنویسی شد"
+
             has_media = any(_is_photo_message(m) or _is_video_message(m) for m in ordered_messages)
-            final_caption = clean_and_sign_text(raw_text, is_caption=has_media)
+            final_caption = clean_and_sign_text(text_for_signing, is_caption=has_media)
             norm_target = normalize_channel_id(TARGET_CHANNEL_ID)
 
-            # ۳. حالت الف: پست فقط متنی است (بدون عکس و ویدیو)
+            # ۴. حالت الف: پست فقط متنی است (بدون عکس و ویدیو)
             if not has_media:
                 if not raw_text:
                     return
@@ -302,30 +451,52 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
                 await add_published_record(text_summary=clean_summary, media_phash=None)
                 await log_daily_stat("published")
                 logger.info("پست متنی جدید با موفقیت در کانال اصلی منتشر شد.")
+                await _reply_in_staging(
+                    staged_msg_id,
+                    f"✅ <b>منتشر شد در کانال اصلی</b>\n✍️ وضعیت متن: {html.escape(text_status_note)}",
+                )
                 return
 
-            # ۴. حالت ب: پست دارای رسانه (تکی یا آلبوم/اسلایدی)
+            # ۵. حالت ب: پست دارای رسانه (تکی یا آلبوم/اسلایدی)
             ready_files: list[Path] = []
             recorded_phashes: list[str] = []
+            media_notes: list[str] = []
+            media_index = 0
 
             for m in ordered_messages:
                 if _is_photo_message(m):
-                    ok, f_path, phash, _, temps = await _process_single_photo(m)
+                    media_index += 1
+                    ok, f_path, phash, wm_note, reject_reason, temps = await _process_single_photo(m)
                     all_temp_files.extend(temps)
                     if not ok or not f_path:
+                        prefix = f"اسلاید {media_index}: " if len(ordered_messages) > 1 else ""
+                        await _reply_in_staging(
+                            staged_msg_id,
+                            f"🚫 <b>مسدود شد:</b> {html.escape(prefix + reject_reason)}",
+                        )
                         return
                     ready_files.append(f_path)
                     if phash:
                         recorded_phashes.append(phash)
+                    if wm_note:
+                        media_notes.append(wm_note)
 
                 elif _is_video_message(m):
-                    ok, f_path, phash, _, temps = await _process_single_video(m)
+                    media_index += 1
+                    ok, f_path, phash, wm_note, reject_reason, temps = await _process_single_video(m)
                     all_temp_files.extend(temps)
                     if not ok or not f_path:
+                        prefix = f"اسلاید {media_index}: " if len(ordered_messages) > 1 else ""
+                        await _reply_in_staging(
+                            staged_msg_id,
+                            f"🚫 <b>مسدود شد:</b> {html.escape(prefix + reject_reason)}",
+                        )
                         return
                     ready_files.append(f_path)
                     if phash:
                         recorded_phashes.append(phash)
+                    if wm_note:
+                        media_notes.append(wm_note)
 
             if not ready_files:
                 logger.info("هیچ رسانه قابل انتشاری در پست یافت نشد.")
@@ -358,8 +529,20 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
             await log_daily_stat("published")
             logger.info(f"پست رسانه‌ای ({len(ready_files)} اسلاید/فایل) با موفقیت در کانال اصلی منتشر شد.")
 
+            unique_media_notes = " | ".join(dict.fromkeys(media_notes)) if media_notes else "رسانه تمیز"
+            await _reply_in_staging(
+                staged_msg_id,
+                f"✅ <b>منتشر شد در کانال اصلی</b> ({len(ready_files)} رسانه)\n"
+                f"✍️ وضعیت متن: {html.escape(text_status_note)}\n"
+                f"🖼 وضعیت رسانه: {html.escape(unique_media_notes)}",
+            )
+
         except Exception as e:
             logger.error(f"خطای غیرمنتظره در پردازش خط لوله پست: {e}", exc_info=True)
+            await _reply_in_staging(
+                staged_msg_id,
+                f"❌ <b>خطای سیستمی در پردازش پست:</b> <code>{html.escape(type(e).__name__)}</code>",
+            )
         finally:
             cleanup_temp_files(*all_temp_files)
 
@@ -406,6 +589,6 @@ def register_telethon_handlers() -> None:
         logger.info(f"پست جدید (ID: {event.message.id}) از کانال {norm_chat} دریافت شد.")
         await _handle_post_pipeline([event.message])
 
-    logger.info("هندلرهای مانیتورینگ زنده Telethon (شامل پست‌های اسلایدی) با موفقیت ثبت شدند.")
+    logger.info("هندلرهای مانیتورینگ زنده Telethon (شامل پست‌های اسلایدی و گزارش گروه واسط) با موفقیت ثبت شدند.")
 
     

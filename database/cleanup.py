@@ -3,7 +3,7 @@ import logging
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import aiosqlite
-from config.settings import DB_PATH
+from config.settings import CLEANUP_HOUR, CLEANUP_MINUTE, DB_PATH
 
 logger = logging.getLogger(__name__)
 
@@ -23,12 +23,14 @@ async def run_cleanup_once() -> tuple[int, int]:
     deleted_stats = 0
 
     try:
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
+            await db.execute("PRAGMA busy_timeout = 5000;")
+
             # ۱. حذف رکوردهای تاریخچه انتشار قدیمی‌تر از ۲۴ ساعت
             cursor_hist = await db.execute(
                 """
                 DELETE FROM published_history
-                WHERE published_at < datetime('now', '-24 hours')
+                WHERE created_at < datetime('now', '-24 hours')
                 """
             )
             deleted_history = cursor_hist.rowcount if cursor_hist.rowcount and cursor_hist.rowcount > 0 else 0
@@ -37,7 +39,7 @@ async def run_cleanup_once() -> tuple[int, int]:
             cursor_stats = await db.execute(
                 """
                 DELETE FROM daily_stats
-                WHERE stat_date < date('now', '-7 days')
+                WHERE created_at < datetime('now', '-7 days')
                 """
             )
             deleted_stats = cursor_stats.rowcount if cursor_stats.rowcount and cursor_stats.rowcount > 0 else 0
@@ -57,12 +59,17 @@ async def run_cleanup_once() -> tuple[int, int]:
         return deleted_history, deleted_stats
 
 
-def _seconds_until_next_4am_tehran() -> float:
-    """محاسبه دقیق تعداد ثانیه‌های باقی‌مانده تا ساعت ۴:۰۰ بامداد بعدی به وقت تهران."""
+def _seconds_until_next_cleanup_tehran() -> float:
+    """محاسبه دقیق تعداد ثانیه‌های باقی‌مانده تا ساعت پاک‌سازی بعدی به وقت تهران."""
     now_tehran = datetime.now(TEHRAN_TZ)
-    target_time = now_tehran.replace(hour=4, minute=0, second=0, microsecond=0)
+    target_time = now_tehran.replace(
+        hour=CLEANUP_HOUR,
+        minute=CLEANUP_MINUTE,
+        second=0,
+        microsecond=0,
+    )
 
-    # اگر الان از ساعت ۴ بامداد گذشته است، هدف را ۴ بامداد فردا قرار بده
+    # اگر الان از ساعت هدف گذشته است، زمان اجرا را فردا قرار بده
     if now_tehran >= target_time:
         target_time += timedelta(days=1)
 
@@ -71,14 +78,16 @@ def _seconds_until_next_4am_tehran() -> float:
 
 async def schedule_daily_cleanup() -> None:
     """
-    حلقه زمان‌بند دائمی که هر شب رأس ساعت ۴:۰۰ بامداد به وقت تهران
+    حلقه زمان‌بند دائمی که هر شب رأس ساعت تنظیم‌شده به وقت تهران
     پاک‌سازی خودکار دیتابیس را اجرا می‌کند.
     """
-    logger.info("⏰ زمان‌بند پاک‌سازی خودکار دیتابیس (ساعت ۴:۰۰ بامداد تهران) فعال شد.")
+    logger.info(
+        f"⏰ زمان‌بند پاک‌سازی خودکار دیتابیس (ساعت {CLEANUP_HOUR:02d}:{CLEANUP_MINUTE:02d} تهران) فعال شد."
+    )
 
     while True:
         try:
-            wait_seconds = _seconds_until_next_4am_tehran()
+            wait_seconds = _seconds_until_next_cleanup_tehran()
             hours = int(wait_seconds // 3600)
             minutes = int((wait_seconds % 3600) // 60)
             logger.info(f"پاک‌سازی خودکار بعدی دیتابیس تا {hours} ساعت و {minutes} دقیقه دیگر اجرا می‌شود.")
