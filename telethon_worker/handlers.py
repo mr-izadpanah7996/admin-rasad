@@ -13,7 +13,6 @@ from telethon.tl.types import (
     InputMediaUploadedDocument,
     InputMediaUploadedPhoto,
     InputSingleMedia,
-    KeyboardButtonUrl,
     Message,
     ReplyInlineMarkup,
 )
@@ -94,11 +93,13 @@ def _has_promotional_inline_buttons(ordered_messages: list[Message]) -> tuple[bo
         if isinstance(markup, ReplyInlineMarkup):
             for row in markup.rows:
                 for btn in row.buttons:
-                    if isinstance(btn, KeyboardButtonUrl) and btn.url:
-                        u_low = btn.url.lower()
+                    btn_url = getattr(btn, "url", None)
+                    if btn_url:
+                        u_low = str(btn_url).lower()
                         if any(dom in u_low for dom in allowed_domains):
                             continue
-                        return True, f"وجود دکمه شیشه‌ای تبلیغاتی ({btn.text})"
+                        btn_text = getattr(btn, "text", "لینک")
+                        return True, f"وجود دکمه شیشه‌ای تبلیغاتی ({btn_text})"
     return False, ""
 
 
