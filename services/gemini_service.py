@@ -17,6 +17,26 @@ logger = logging.getLogger(__name__)
 MAX_RETRY_ATTEMPTS: int = 7
 RETRY_DELAY_SECONDS: float = 5.0
 
+# تنظیمات ایمنی برای جلوگیری از مسدود شدن کری‌خوانی‌ها و بحث‌های داغ فوتبالی
+_SAFETY_SETTINGS = [
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+]
+
 
 # ==========================================
 # ۱. مدل‌های خروجی ساختاریافته (Structured Outputs)
@@ -65,13 +85,17 @@ class TextProcessingResult(BaseModel):
         default="",
         description="در صورت تکراری بودن، توضیح کوتاه فارسی درباره اینکه کدام خبر قبلی مشابه این است"
     )
+    was_rewritten: bool = Field(
+        default=False,
+        description="اگر متن کپشن شخصی ادمین بود و جمله‌بندی آن تغییر داده شد True، و اگر خبر رسمی/لیست بود و دست نخورد False"
+    )
     rewritten_text: str = Field(
         default="",
-        description="فقط متن نهایی بازنویسی‌شده با لحن خبری، رسمی و حرفه‌ای بدون هیچ مقدمه یا توضیح اضافه"
+        description="متن نهایی آماده انتشار با حفظ ایموجی‌ها (بدون آیدی کانال و بدون توضیح اضافه)"
     )
     api_failed: bool = Field(
         default=False,
-        description="در صورت شکست کامل ارتباط با جمینای True می‌شود تا متن خام و ویرایش‌نشده منتشر نشود"
+        description="در صورت شکست کامل ارتباط با جمینای True می‌شود تا متن خام و بررسی‌نشده منتشر نشود"
     )
 
 
@@ -146,10 +170,12 @@ class GeminiManager:
                         response_mime_type="application/json",
                         response_schema=schema,
                         temperature=temperature,
+                        safety_settings=_SAFETY_SETTINGS,
                     ),
                 )
-                if response and response.text:
-                    data = json.loads(response.text)
+                raw_json = getattr(response, "text", None)
+                if raw_json:
+                    data = json.loads(raw_json)
                     return schema.model_validate(data)
                 raise ValueError("پاسخ خالی از Gemini دریافت شد.")
             except Exception as e:
@@ -262,16 +288,18 @@ async def analyze_video_frames_watermark(frame_paths: list[Path]) -> VideoWaterm
 
 async def process_post_text_with_ai(new_text: str, recent_records: list[dict]) -> TextProcessingResult:
     """
-    پردازش یکپارچه متن پست با جمینای در یک تماس واحد:
-    ۱. تشخیص پست‌های تبلیغاتی یا غیرورزشی (با استثنا کردن خرید بلیت بازی‌های پرسپولیس)
+    پردازش هوشمند متن پست با جمینای در یک تماس واحد:
+    ۱. تشخیص پست‌های تبلیغاتی (با استثنا کردن خرید بلیت بازی‌های پرسپولیس)
     ۲. مقایسه معنایی با ۴۰ خبر اخیر برای جلوگیری از انتشار تکراری
-    ۳. بازنویسی حرفه‌ای و رسمی‌تر کردن لحن کپشن با حفظ کامل محتوا و بار انتقادی
+    ۳. تشخیص نوع متن: اگر خبر رسمی/فهرست/نقل‌قول باشد دست نخورده می‌ماند؛
+       فقط اگر کپشن شخصی ادمین مبدا باشد، با حفظ لحن هواداری، کری‌خوانی، صراحت و ایموجی‌ها جمله‌بندی آن تغییر می‌کند.
     """
     clean_input = (new_text or "").strip()
     if not clean_input:
         return TextProcessingResult(
             is_advertisement=False,
             is_duplicate=False,
+            was_rewritten=False,
             rewritten_text="",
             api_failed=False,
         )
@@ -285,12 +313,12 @@ async def process_post_text_with_ai(new_text: str, recent_records: list[dict]) -
     history_block = "\n".join(history_lines) if history_lines else "هنوز خبری ثبت نشده است."
 
     prompt = f"""
-تو سردبیر ارشد و حرفه‌ای یک کانال خبری رسمی و معتبر درباره باشگاه پرسپولیس و فوتبال ایران هستی.
+تو مدیر محتوای هوشمند یک کانال هواداری پرشور و پرمخاطب باشگاه پرسپولیس در تلگرام هستی.
 پست ورودی زیر را بررسی کن و دقیقاً بر اساس ۳ مرحله زیر عمل کن:
 
 ### مرحله ۱: تشخیص تبلیغات (is_advertisement)
 - بررسی کن آیا این پست یک تبلیغ تجاری، تبادل کانال، معرفی اپلیکیشن/فروشگاه/ارز دیجیتال/شرط‌بندی/وام، یا محتوای کاملاً غیرمرتبط با فوتبال و ورزش است؟
-- **استثناهای بسیار مهم (این موارد تبلیغ نیستند و باید منتشر شوند):**
+- استثناهای بسیار مهم (این موارد تبلیغ نیستند و باید منتشر شوند):
   1. اطلاعیه‌های فروش بلیت مسابقات پرسپولیس و لینک سامانه‌های رسمی بلیت‌فروشی فوتبال (مثل footballeticket.ir، gishe3 و...).
   2. اطلاعیه‌های رسمی باشگاه پرسپولیس یا اسپانسر رسمی باشگاه درباره تیم و هواداران.
 - اگر پست تبلیغاتی بود، مقدار is_advertisement را true بگذار، دلیل آن را در ad_reason بنویس و مراحل بعدی را انجام نده.
@@ -301,13 +329,28 @@ async def process_post_text_with_ai(new_text: str, recent_records: list[dict]) -
 - اگر اصل خبر، نقل‌قول، مصدومیت، حکم یا اتفاق مطرح‌شده قبلاً در لیست بالا آمده است (حتی با کلمات متفاوت)، مقدار is_duplicate را true بگذار و علت را در duplicate_reason بنویس.
 - اگر خبر جدید است یا جزئیات/آمار تازه‌ای دارد، is_duplicate را false بگذار.
 
-### مرحله ۳: بازنویسی حرفه‌ای و رسمی‌تر کردن لحن (rewritten_text)
-- اگر پست نه تبلیغ است و نه تکراری، متن آن را به زبان فارسی روان، خبری، رسمی و اختصاصی بازنویسی کن تا به هیچ وجه شبیه متن کپی‌شده از کانال مبدا نباشد:
-  1. اصل خبر، اسامی، اعداد، آمار، زمان‌ها، نقل‌قول‌ها و **لینک‌های رسمی خرید بلیت بازی‌ها (در صورت وجود)** را دقیقاً حفظ کن و هیچ اطلاعاتی از خودت اضافه نکن.
-  2. اگر متن اصلی لحن انتقادی، گلایه یا نارضایتی نسبت به عملکرد یک بازیکن، مربی یا مدیر دارد، **حتماً همان موضع و بار انتقادی را حفظ کن**، اما الفاظ رکیک، توهین‌های خیابانی یا لحن بسیار عامیانه را به نقدی صریح، محترمانه و رسانه‌ای تبدیل کن.
-  3. جمله‌بندی و ساختار پاراگراف‌ها را طوری تغییر بده که متن کاملاً تازه و اختصاصی به نظر برسد.
-  4. هیچ آیدی کانال (@...)، لینک کانال تلگرامی یا امضایی در متن بازنویسی‌شده قرار نده.
-  5. **بسیار مهم:** در خروجی rewritten_text فقط و فقط خودِ متن نهایی خبر را بنویس و از نوشتن عباراتی مثل «متن بازنویسی‌شده:» در ابتدای آن خودداری کن.
+### مرحله ۳: تصمیم‌گیری درباره تغییر جمله‌بندی یا حفظ عین متن (was_rewritten و rewritten_text)
+با دقت تشخیص بده که متن ورودی جزو کدام دسته است:
+
+**دسته اول: متون خبری استاندارد، رسمی، نقل‌قول مصاحبه، ترکیب تیم، جدول یا لیست اسامی بازیکنان**
+- اگر متن یک خبر عادی و عمومی است (مثلاً خبر مصدومیت، ساعت بازی، نقل‌قول از مربی/بازیکن، اطلاعیه باشگاه، یا لیست اسامی بازیکنان و ترکیب تیم):
+  - **مطلقاً کلمات، جملات و اسامی بازیکنان را تغییر نده!**
+  - ایموجی‌های موجود در متن را عیناً حفظ کن (و اگر متن اصلاً هیچ ایموجی‌ای نداشت، فقط ۱ تا ۲ ایموجی مرتبط مثل 🔴 یا ⚽️ یا 🚨 در ابتدای خبر اضافه کن).
+  - مقدار `was_rewritten` را `false` بگذار و متن را در `rewritten_text` برگردان.
+
+**دسته دوم: کپشن‌های شخصی ادمین کانال مبدا (کری‌خوانی، تحلیل شخصی، واکنش احساسی هواداری)**
+- فقط زمانی که مشخص است ادمین کانال مبدا با ادبیات و جمله‌بندی شخصی خودش چیزی نوشته (مثلاً کری‌خوانی علیه رقیب، طعنه، عصبانیت از داوری یا تعریف/انتقاد احساسی از بازی) و کپی کردن عین جمله تابلو است:
+  1. **ساختار جمله‌بندی و چیدمان کلمات را تغییر بده** تا مشخص نباشد متن مستقیماً از کانال دیگری کپی شده است.
+  2. **مطلقاً متن را اداری، خشک یا کتابی نکن!** همان لحن محاوره‌ای، صمیمی، تند و هواداری را حفظ کن.
+  3. **به هیچ وجه تلطیف یا سانسور نکن!** اگر در متن کری‌خوانی یا لحن تند و صریح هواداری وجود دارد، اصل پیام، شدت احساس و کلمات کلیدی آن را بدون تغییر یا مودب کردن حفظ کن و فقط ساختار جمله را عوض کن.
+  4. اگر متن ترکیبی است (مثلاً اولش نقل‌قول رسمی است و آخرش نظر ادمین مبدا)، فقط بخش نظر ادمین را بازنویسی کن و نقل‌قول رسمی را دست‌نخورده بگذار.
+  5. **اسامی بازیکنان، مربیان، اعداد، زمان‌ها و لینک‌های رسمی خرید بلیت را مطلقاً تغییر نده.**
+  6. **حفظ و درج ایموجی‌ها (بسیار مهم):** ایموجی‌های موجود در متن اصلی را حفظ کن و حتماً ایموجی‌های مرتبط با حال‌وهوای متن (مثل 🔴، 🔥، ⚽️، 🚨، ❌، ✅، 😂، 😡) را در جای مناسب متن قرار بده تا ظاهر پست جذاب و هواداری باشد.
+  7. مقدار `was_rewritten` را `true` بگذار.
+
+قانون عمومی خروجی `rewritten_text`:
+- هیچ آیدی کانال (@...) یا لینک کانال تلگرامی در متن قرار نده.
+- فقط و فقط خودِ متن نهایی را بنویس و هیچ مقدمه یا توضیح اضافه‌ای اول یا آخر آن نگذار.
 
 متن پست ورودی:
 \"\"\"{clean_input}\"\"\"
@@ -321,6 +364,7 @@ async def process_post_text_with_ai(new_text: str, recent_records: list[dict]) -
         )
         if not result.is_advertisement and not result.is_duplicate and not result.rewritten_text.strip():
             result.rewritten_text = clean_input
+            result.was_rewritten = False
         result.api_failed = False
         return result
     except Exception as e:
@@ -328,6 +372,7 @@ async def process_post_text_with_ai(new_text: str, recent_records: list[dict]) -
         return TextProcessingResult(
             is_advertisement=False,
             is_duplicate=False,
+            was_rewritten=False,
             rewritten_text="",
             api_failed=True,
         )

@@ -14,6 +14,7 @@ from telethon.tl.types import (
     InputMediaUploadedPhoto,
     InputSingleMedia,
     Message,
+    MessageMediaPoll,
     ReplyInlineMarkup,
 )
 from config.settings import (
@@ -60,6 +61,15 @@ logger = logging.getLogger(__name__)
 
 # پردازش نوبتی پست‌ها برای جلوگیری از Race Condition در ضدتکرار و حفظ منابع سرور
 _PROCESSING_SEMAPHORE = asyncio.Semaphore(1)
+
+
+def _is_poll_or_quiz_message(msg: Message) -> bool:
+    """تشخیص اینکه پیام از نوع نظرسنجی (Poll) یا کوییز (Quiz) است."""
+    if getattr(msg, "poll", None) is not None:
+        return True
+    if isinstance(getattr(msg, "media", None), MessageMediaPoll):
+        return True
+    return False
 
 
 def _is_video_message(msg: Message) -> bool:
@@ -118,7 +128,7 @@ def _extract_combined_raw_text(ordered_messages: list[Message]) -> str:
 def _prepare_full_text_for_ai(raw_text: str) -> str:
     """
     پاک‌سازی آیدی‌ها و لینک‌های کانال مبدا از کل متن بدون برش کاراکترها،
-    تا هوش مصنوعی کل خبر را کامل دریافت و بازنویسی کند.
+    تا هوش مصنوعی کل خبر را کامل دریافت و بررسی کند.
     """
     if not raw_text:
         return ""
@@ -359,7 +369,7 @@ async def _send_slidable_album(target_entity: int, files: list[Path], caption: s
 
 
 async def _handle_post_pipeline(messages: list[Message]) -> None:
-    """خط لوله کامل پردازش، بازنویسی، فیلتر تبلیغات، کاور واترمارک و گزارش زنده در گروه واسط."""
+    """خط لوله کامل پردازش، فیلتر نظرسنجی و تبلیغات، بازنویسی هوشمند، کاور واترمارک و گزارش زنده در گروه واسط."""
     async with _PROCESSING_SEMAPHORE:
         all_temp_files: list[Path] = []
         staged_msg_id: int | None = None
@@ -370,12 +380,21 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
             # ۱. ارسال نسخه خام به گروه واسط و دریافت آیدی پیام برای گزارش زنده
             staged_msg_id = await _forward_to_staging(ordered_messages)
 
+            # ۲. مسدود کردن نظرسنجی‌ها (Polls) و کوییزها (Quizzes)
+            if any(_is_poll_or_quiz_message(m) for m in ordered_messages):
+                logger.info("نظرسنجی یا کوییز دریافت شد و طبق تنظیمات مسدود گردید.")
+                await _reply_in_staging(
+                    staged_msg_id,
+                    "📊 <b>مسدود شد:</b> نظرسنجی و کوییز در کانال مقصد منتشر نمی‌شود.",
+                )
+                return
+
             # استخراج متن کامل و خلاصه متن برای مقایسه ضدتکرار
             raw_text = _extract_combined_raw_text(ordered_messages)
             full_text_for_ai = _prepare_full_text_for_ai(raw_text)
             clean_summary = extract_clean_summary(raw_text)
 
-            # ۲. بررسی دکمه‌های شیشه‌ای تبلیغاتی و کلیدواژه‌های قطعی تبلیغات (بدون مصرف API)
+            # ۳. بررسی دکمه‌های شیشه‌ای تبلیغاتی و کلیدواژه‌های قطعی تبلیغات (بدون مصرف API)
             has_ad_btn, btn_reason = _has_promotional_inline_buttons(ordered_messages)
             if has_ad_btn:
                 logger.info(f"پست تبلیغاتی مسدود شد | دلیل: {btn_reason}")
@@ -396,7 +415,7 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
                 )
                 return
 
-            # ۳. پردازش هوشمند متن کامل با جمینای (تشخیص تبلیغ + مقایسه با ۴۰ خبر اخیر + بازنویسی لحن)
+            # ۴. پردازش هوشمند متن کامل با جمینای (تشخیص تبلیغ + مقایسه با ۴۰ خبر اخیر + بازنویسی انتخابی)
             text_for_signing = raw_text
             text_status_note = "بدون متن"
 
@@ -408,7 +427,7 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
                     logger.warning("پردازش متنی جمینای ناموفق بود؛ برای جلوگیری از انتشار متن خام، پست متوقف شد.")
                     await _reply_in_staging(
                         staged_msg_id,
-                        "⚠️ <b>متوقف شد:</b> خطا در ارتباط با Gemini API هنگام بررسی و بازنویسی متن.",
+                        "⚠️ <b>متوقف شد:</b> خطا در ارتباط با Gemini API هنگام بررسی متن.",
                     )
                     return
 
@@ -434,13 +453,16 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
 
                 if ai_text_res.rewritten_text.strip():
                     text_for_signing = ai_text_res.rewritten_text.strip()
-                    text_status_note = "لحن متن رسمی و بازنویسی شد"
+                    if ai_text_res.was_rewritten:
+                        text_status_note = "جمله‌بندی کپشن ادمین مبدا بازنویسی شد (لحن هواداری و ایموجی‌ها حفظ شد)"
+                    else:
+                        text_status_note = "متن خبری/رسمی بدون تغییر منتشر شد"
 
             has_media = any(_is_photo_message(m) or _is_video_message(m) for m in ordered_messages)
             final_caption = clean_and_sign_text(text_for_signing, is_caption=has_media)
             norm_target = normalize_channel_id(TARGET_CHANNEL_ID)
 
-            # ۴. حالت الف: پست فقط متنی است (بدون عکس و ویدیو)
+            # ۵. حالت الف: پست فقط متنی است (بدون عکس و ویدیو)
             if not has_media:
                 if not raw_text:
                     return
@@ -458,7 +480,7 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
                 )
                 return
 
-            # ۵. حالت ب: پست دارای رسانه (تکی یا آلبوم/اسلایدی)
+            # ۶. حالت ب: پست دارای رسانه (تکی یا آلبوم/اسلایدی)
             ready_files: list[Path] = []
             recorded_phashes: list[str] = []
             media_notes: list[str] = []
@@ -590,6 +612,6 @@ def register_telethon_handlers() -> None:
         logger.info(f"پست جدید (ID: {event.message.id}) از کانال {norm_chat} دریافت شد.")
         await _handle_post_pipeline([event.message])
 
-    logger.info("هندلرهای مانیتورینگ زنده Telethon (شامل پست‌های اسلایدی و گزارش گروه واسط) با موفقیت ثبت شدند.")
+    logger.info("هندلرهای مانیتورینگ زنده Telethon (شامل فیلتر نظرسنجی و گزارش گروه واسط) با موفقیت ثبت شدند.")
 
     
