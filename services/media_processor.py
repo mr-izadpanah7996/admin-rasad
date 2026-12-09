@@ -6,9 +6,9 @@ from pathlib import Path
 import imagehash
 from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageStat
 from config.settings import (
+    PHASH_SIMILARITY_THRESHOLD,
     TEMP_DIR,
     WATERMARK_PATH,
-    PHASH_SIMILARITY_THRESHOLD,
 )
 
 logger = logging.getLogger(__name__)
@@ -81,6 +81,12 @@ def _box_to_pixels(box_2d: list[int], width: int, height: int, pad_ratio: float 
     return x1, y1, x2, y2
 
 
+def _get_pixels(crop_img: Image.Image) -> list[tuple[int, int, int]]:
+    if hasattr(crop_img, "get_flattened_data"):
+        return list(crop_img.get_flattened_data())
+    return list(crop_img.getdata())
+
+
 def _sample_surrounding_color(img: Image.Image, x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int]:
     """
     نمونه‌برداری دقیق فقط از نوار حاشیه بیرونی اطراف کادر واترمارک (بدون تاثیر گرفتن از رنگ خودِ واترمارک).
@@ -89,29 +95,24 @@ def _sample_surrounding_color(img: Image.Image, x1: int, y1: int, x2: int, y2: i
     margin = 6
     border_pixels: list[tuple[int, int, int]] = []
 
-    # نوار بالایی
     if y1 - margin >= 0:
         top_strip = img.crop((max(0, x1 - margin), max(0, y1 - margin), min(w, x2 + margin), y1))
-        border_pixels.extend(top_strip.getdata())
-    # نوار پایینی
+        border_pixels.extend(_get_pixels(top_strip))
     if y2 + margin <= h:
         bot_strip = img.crop((max(0, x1 - margin), y2, min(w, x2 + margin), min(h, y2 + margin)))
-        border_pixels.extend(bot_strip.getdata())
-    # نوار چپ
+        border_pixels.extend(_get_pixels(bot_strip))
     if x1 - margin >= 0:
         left_strip = img.crop((max(0, x1 - margin), y1, x1, y2))
-        border_pixels.extend(left_strip.getdata())
-    # نوار راست
+        border_pixels.extend(_get_pixels(left_strip))
     if x2 + margin <= w:
         right_strip = img.crop((x2, y1, min(w, x2 + margin), y2))
-        border_pixels.extend(right_strip.getdata())
+        border_pixels.extend(_get_pixels(right_strip))
 
     if not border_pixels:
         crop = img.crop((max(0, x1 - margin), max(0, y1 - margin), min(w, x2 + margin), min(h, y2 + margin)))
         stat = ImageStat.Stat(crop)
         return tuple(int(c) for c in stat.median[:3])  # type: ignore
 
-    # محاسبه میانه (Median) کانال‌های R, G, B برای حذف نویزهای لبه‌ای
     rs = sorted(p[0] for p in border_pixels)
     gs = sorted(p[1] for p in border_pixels)
     bs = sorted(p[2] for p in border_pixels)
@@ -121,7 +122,6 @@ def _sample_surrounding_color(img: Image.Image, x1: int, y1: int, x2: int, y2: i
 
 def _replace_image_watermark_sync(image_path: Path, box_2d: list[int], output_path: Path) -> Path:
     with Image.open(image_path) as raw_img:
-        # اصلاح خودکار جهت چرخش EXIF برای انطباق کامل مختصات با خروجی جمینای
         base_img = ImageOps.exif_transpose(raw_img)
         img = base_img.convert("RGBA")
         w, h = img.size
@@ -129,7 +129,6 @@ def _replace_image_watermark_sync(image_path: Path, box_2d: list[int], output_pa
         box_w = max(20, x2 - x1)
         box_h = max(20, y2 - y1)
 
-        # ۱. نمونه‌برداری از رنگ حاشیه بیرون و محو کردن واترمارک قبلی با لبه‌های نرم
         bg_color = _sample_surrounding_color(img.convert("RGB"), x1, y1, x2, y2)
         patch = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(patch)
@@ -138,7 +137,6 @@ def _replace_image_watermark_sync(image_path: Path, box_2d: list[int], output_pa
         patch = patch.filter(ImageFilter.GaussianBlur(radius=2.2))
         img = Image.alpha_composite(img, patch)
 
-        # ۲. بارگذاری و تغییر اندازه متناسب لوگوی کانال خودمان بدون بزرگ‌نمایی بیش از حد
         if WATERMARK_PATH.exists():
             with Image.open(WATERMARK_PATH) as wm_raw:
                 wm = wm_raw.convert("RGBA")
@@ -177,7 +175,7 @@ async def replace_image_watermark(image_path: Path, box_2d: list[int]) -> Path:
 
 
 # ==========================================
-# ۳. استخراج فریم و جایگزینی واترمارک ویدیو (FFmpeg)
+# ۳. استخراج فریم، تامنیل و جایگزینی واترمارک ویدیو (FFmpeg)
 # ==========================================
 
 async def _run_subprocess(cmd: list[str]) -> tuple[int, str, str]:
@@ -264,6 +262,36 @@ async def extract_video_frames(video_path: Path) -> list[Path]:
     return [fp for fp in results if fp is not None]
 
 
+async def generate_video_thumbnail(video_path: Path) -> Path | None:
+    """
+    تولید تصویر تامنیل استاندارد تلگرام (JPEG، ابعاد زوج و حداکثر عرض ۳۲۰ پیکسل)
+    از ویدیوی پردازش‌شده تا تامنیل ویدیو هنگام انتشار در کانال حفظ شود.
+    """
+    if not video_path.exists():
+        return None
+
+    duration, _, _ = await _get_video_info(video_path)
+    ts = 0.5 if duration <= 1.0 else min(2.0, duration * 0.20)
+    thumb_path = TEMP_DIR / f"thumb_{uuid.uuid4().hex[:10]}.jpg"
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss", f"{ts:.2f}",
+        "-i", str(video_path),
+        "-frames:v", "1",
+        "-vf", "scale='trunc(min(320,iw)/2)*2':-2",
+        "-q:v", "4",
+        str(thumb_path),
+    ]
+    code, _, _ = await _run_subprocess(cmd)
+    if code == 0 and thumb_path.exists() and thumb_path.stat().st_size > 0:
+        return thumb_path
+
+    cleanup_temp_files(thumb_path)
+    return None
+
+
 async def replace_video_watermark(video_path: Path, box_2d: list[int]) -> Path:
     """
     محو کردن واترمارک ثابت کانال هواداری روی ویدیو با فیلتر delogo
@@ -278,7 +306,6 @@ async def replace_video_watermark(video_path: Path, box_2d: list[int]) -> Path:
 
     x1, y1, x2, y2 = _box_to_pixels(box_2d, width, height, pad_ratio=0.05)
 
-    # فیلتر delogo در FFmpeg نیاز دارد کادر حداقل ۲ پیکسل از لبه‌های ویدیو فاصله داشته باشد
     x1 = max(2, min(width - 14, x1))
     y1 = max(2, min(height - 14, y1))
     x2 = max(x1 + 10, min(width - 2, x2))
@@ -290,7 +317,6 @@ async def replace_video_watermark(video_path: Path, box_2d: list[int]) -> Path:
     output_path = TEMP_DIR / f"wm_vid_{uuid.uuid4().hex[:10]}.mp4"
 
     if WATERMARK_PATH.exists():
-        # قفل کردن هم‌زمان عرض و ارتفاع لوگو برای جلوگیری از بزرگ‌نمایی بیش از حد در ویدیوهای عریض
         max_logo_w = min(int(width * 0.26), max(box_w + 16, int(width * 0.15)))
         max_logo_h = min(int(height * 0.12), max(box_h + 12, int(height * 0.08)))
         cx = (x1 + x2) // 2
