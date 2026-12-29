@@ -16,23 +16,31 @@ from bot_admin.keyboards import (
     get_admins_menu_keyboard,
     get_cancel_keyboard,
     get_channels_menu_keyboard,
+    get_limit_menu_keyboard,
     get_main_menu_keyboard,
     get_remove_admin_keyboard,
     get_remove_channel_keyboard,
     get_stats_menu_keyboard,
 )
-from config.settings import OWNER_ID, TARGET_CHANNEL_USERNAME
+from config.settings import (
+    MAX_NEWS_CHECK_LIMIT,
+    MIN_NEWS_CHECK_LIMIT,
+    OWNER_ID,
+    TARGET_CHANNEL_USERNAME,
+)
 from database.cleanup import run_cleanup_once
 from database.db import (
     add_admin,
     add_source_channel,
     get_24h_stats,
     get_all_admins,
+    get_duplicate_check_limit,
     get_source_channels,
     is_bot_active,
     remove_admin,
     remove_source_channel,
     set_bot_active,
+    set_duplicate_check_limit,
 )
 from telethon_worker.client import join_and_resolve_channel, leave_channel_safely
 
@@ -46,6 +54,7 @@ _MANUAL_CLEANUP_LOCK = asyncio.Lock()
 class AdminStates(StatesGroup):
     waiting_for_channel = State()
     waiting_for_admin_id = State()
+    waiting_for_dup_limit = State()
 
 
 # ==========================================
@@ -55,14 +64,28 @@ class AdminStates(StatesGroup):
 async def _build_main_menu_text() -> str:
     active = await is_bot_active()
     channels = await get_source_channels()
+    dup_limit = await get_duplicate_check_limit()
     status_label = "🟢 روشن و در حال رصد زنده" if active else "🔴 خاموش (متوقف)"
 
     return (
         f"🛡 <b>پنل مدیریت ربات ادمین هوشمند پرسپولیس</b>\n\n"
         f"• وضعیت سیستم: <b>{status_label}</b>\n"
         f"• کانال مقصد: <b>{html.escape(TARGET_CHANNEL_USERNAME)}</b>\n"
-        f"• تعداد کانال‌های مبدا فعال: <b>{len(channels)} کانال</b>\n\n"
+        f"• تعداد کانال‌های مبدا فعال: <b>{len(channels)} کانال</b>\n"
+        f"• خشاب ضدتکرار فعلی: <b>{dup_limit} پست اخیر</b>\n\n"
         f"از دکمه‌های زیر برای کنترل و مدیریت ربات استفاده کنید:"
+    )
+
+
+async def _build_limit_menu_text() -> str:
+    current_limit = await get_duplicate_check_limit()
+    return (
+        f"♻️ <b>تنظیم پویای خشاب ضدتکرار</b>\n\n"
+        f"مقدار فعلی: <b>{current_limit} پست اخیر</b>\n\n"
+        f"هر پستی که دریافت شود، با <b>{current_limit}</b> خبر آخر مقایسه می‌شود تا تکراری نباشد.\n"
+        f"• روزهای شلوغ و پرخبر: عدد را روی <b>60 تا 100</b> بگذارید.\n"
+        f"• روزهای کم‌خبر: عدد را روی <b>30 یا 40</b> بگذارید.\n\n"
+        f"از دکمه‌های آماده زیر انتخاب کنید یا عدد دلخواه ({MIN_NEWS_CHECK_LIMIT} تا {MAX_NEWS_CHECK_LIMIT}) را وارد نمایید:"
     )
 
 
@@ -95,6 +118,7 @@ async def _build_channels_text() -> str:
 async def _build_stats_text() -> str:
     active = await is_bot_active()
     channels = await get_source_channels()
+    dup_limit = await get_duplicate_check_limit()
     stats = await get_24h_stats()
     status_label = "🟢 روشن" if active else "🔴 خاموش"
 
@@ -102,6 +126,7 @@ async def _build_stats_text() -> str:
         f"📊 <b>گزارش عملکرد ۲۴ ساعت اخیر</b>\n\n"
         f"• وضعیت فعلی ربات: <b>{status_label}</b>\n"
         f"• کانال‌های تحت نظر: <b>{len(channels)} کانال</b>\n"
+        f"• خشاب ضدتکرار فعلی: <b>{dup_limit} پست اخیر</b>\n"
         f"──────────────────\n"
         f"✅ پست‌های منتشرشده: <b>{stats['published']}</b>\n"
         f"♻️ خبر/رسانه تکراری مسدودشده: <b>{stats['duplicate_blocked']}</b>\n"
@@ -134,10 +159,11 @@ async def _safe_edit_message(callback: CallbackQuery, text: str, reply_markup) -
 async def cmd_start(message: Message, state: FSMContext, is_owner: bool = False) -> None:
     await state.clear()
     active = await is_bot_active()
+    dup_limit = await get_duplicate_check_limit()
     text = await _build_main_menu_text()
     await message.answer(
         text=text,
-        reply_markup=get_main_menu_keyboard(is_active=active, is_owner=is_owner),
+        reply_markup=get_main_menu_keyboard(is_active=active, is_owner=is_owner, dup_limit=dup_limit),
         parse_mode="HTML",
     )
 
@@ -145,11 +171,12 @@ async def cmd_start(message: Message, state: FSMContext, is_owner: bool = False)
 @admin_router.message(Command("on"))
 async def cmd_turn_on(message: Message, is_owner: bool = False) -> None:
     await set_bot_active(True)
+    dup_limit = await get_duplicate_check_limit()
     actor_id = message.from_user.id if message.from_user else 0
     logger.info(f"ربات توسط ادمین ({actor_id}) روشن شد.")
     await message.answer(
         "🟢 <b>سیستم رصد و انتشار روشن شد.</b>\nپست‌های جدید کانال‌های مبدا به‌صورت زنده پردازش و منتشر می‌شوند.",
-        reply_markup=get_main_menu_keyboard(is_active=True, is_owner=is_owner),
+        reply_markup=get_main_menu_keyboard(is_active=True, is_owner=is_owner, dup_limit=dup_limit),
         parse_mode="HTML",
     )
 
@@ -157,11 +184,44 @@ async def cmd_turn_on(message: Message, is_owner: bool = False) -> None:
 @admin_router.message(Command("off"))
 async def cmd_turn_off(message: Message, is_owner: bool = False) -> None:
     await set_bot_active(False)
+    dup_limit = await get_duplicate_check_limit()
     actor_id = message.from_user.id if message.from_user else 0
     logger.info(f"ربات توسط ادمین ({actor_id}) خاموش شد.")
     await message.answer(
         "🔴 <b>سیستم رصد و انتشار متوقف شد.</b>\nتا زمان روشن کردن مجدد، هیچ پستی منتشر نخواهد شد.",
-        reply_markup=get_main_menu_keyboard(is_active=False, is_owner=is_owner),
+        reply_markup=get_main_menu_keyboard(is_active=False, is_owner=is_owner, dup_limit=dup_limit),
+        parse_mode="HTML",
+    )
+
+
+@admin_router.message(Command("limit"))
+async def cmd_set_limit(message: Message, command: CommandObject) -> None:
+    if not command.args:
+        current_limit = await get_duplicate_check_limit()
+        text = await _build_limit_menu_text()
+        await message.answer(
+            text=text,
+            reply_markup=get_limit_menu_keyboard(current_limit),
+            parse_mode="HTML",
+        )
+        return
+
+    raw_arg = command.args.strip()
+    if not raw_arg.isdigit():
+        await message.answer(
+            f"❌ لطفاً یک عدد صحیح بین <b>{MIN_NEWS_CHECK_LIMIT}</b> تا <b>{MAX_NEWS_CHECK_LIMIT}</b> وارد کنید.\n"
+            f"مثال: <code>/limit 60</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    new_val = int(raw_arg)
+    saved_val = await set_duplicate_check_limit(new_val)
+    actor_id = message.from_user.id if message.from_user else 0
+    logger.info(f"خشاب ضدتکرار توسط ادمین ({actor_id}) روی {saved_val} تنظیم شد.")
+    await message.answer(
+        f"✅ خشاب ضدتکرار با موفقیت روی <b>{saved_val} پست اخیر</b> تنظیم شد.",
+        reply_markup=get_limit_menu_keyboard(saved_val),
         parse_mode="HTML",
     )
 
@@ -257,6 +317,10 @@ async def cb_fsm_cancel(callback: CallbackQuery, state: FSMContext, is_owner: bo
     if target == "menu:channels":
         text = await _build_channels_text()
         await _safe_edit_message(callback, text, get_channels_menu_keyboard())
+    elif target == "menu:limit":
+        current_limit = await get_duplicate_check_limit()
+        text = await _build_limit_menu_text()
+        await _safe_edit_message(callback, text, get_limit_menu_keyboard(current_limit))
     elif target == "menu:admins" and is_owner:
         admins = await get_all_admins()
         await _safe_edit_message(
@@ -266,8 +330,13 @@ async def cb_fsm_cancel(callback: CallbackQuery, state: FSMContext, is_owner: bo
         )
     else:
         active = await is_bot_active()
+        dup_limit = await get_duplicate_check_limit()
         text = await _build_main_menu_text()
-        await _safe_edit_message(callback, text, get_main_menu_keyboard(is_active=active, is_owner=is_owner))
+        await _safe_edit_message(
+            callback,
+            text,
+            get_main_menu_keyboard(is_active=active, is_owner=is_owner, dup_limit=dup_limit),
+        )
 
     await callback.answer("عملیات لغو شد.")
 
@@ -276,8 +345,13 @@ async def cb_fsm_cancel(callback: CallbackQuery, state: FSMContext, is_owner: bo
 async def cb_menu_main(callback: CallbackQuery, state: FSMContext, is_owner: bool = False) -> None:
     await state.clear()
     active = await is_bot_active()
+    dup_limit = await get_duplicate_check_limit()
     text = await _build_main_menu_text()
-    await _safe_edit_message(callback, text, get_main_menu_keyboard(is_active=active, is_owner=is_owner))
+    await _safe_edit_message(
+        callback,
+        text,
+        get_main_menu_keyboard(is_active=active, is_owner=is_owner, dup_limit=dup_limit),
+    )
     await callback.answer()
 
 
@@ -288,10 +362,15 @@ async def cb_toggle_bot(callback: CallbackQuery, is_owner: bool = False) -> None
     action = parts[2] if len(parts) > 2 else "off"
     new_state = (action == "on")
     await set_bot_active(new_state)
+    dup_limit = await get_duplicate_check_limit()
     logger.info(f"وضعیت ربات از طریق پنل تغییر کرد: {'روشن' if new_state else 'خاموش'}")
 
     text = await _build_main_menu_text()
-    await _safe_edit_message(callback, text, get_main_menu_keyboard(is_active=new_state, is_owner=is_owner))
+    await _safe_edit_message(
+        callback,
+        text,
+        get_main_menu_keyboard(is_active=new_state, is_owner=is_owner, dup_limit=dup_limit),
+    )
     await callback.answer("🟢 ربات روشن شد." if new_state else "🔴 ربات خاموش شد.")
 
 
@@ -321,7 +400,75 @@ async def cb_manual_cleanup(callback: CallbackQuery) -> None:
 
 
 # ==========================================
-# ۴. مدیریت کانال‌های مبدا از طریق پنل و FSM
+# ۴. مدیریت پویای خشاب ضدتکرار
+# ==========================================
+
+@admin_router.callback_query(F.data == "menu:limit")
+async def cb_menu_limit(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    current_limit = await get_duplicate_check_limit()
+    text = await _build_limit_menu_text()
+    await _safe_edit_message(callback, text, get_limit_menu_keyboard(current_limit))
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("limit:set:"))
+async def cb_limit_set_preset(callback: CallbackQuery) -> None:
+    data_str = callback.data or ""
+    parts = data_str.split(":")
+    try:
+        new_limit = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer("مقدار نامعتبر است.", show_alert=True)
+        return
+
+    saved_limit = await set_duplicate_check_limit(new_limit)
+    actor_id = callback.from_user.id if callback.from_user else 0
+    logger.info(f"خشاب ضدتکرار توسط ادمین ({actor_id}) روی {saved_limit} تنظیم شد.")
+
+    text = await _build_limit_menu_text()
+    await _safe_edit_message(callback, text, get_limit_menu_keyboard(saved_limit))
+    await callback.answer(f"✅ خشاب روی {saved_limit} پست تنظیم شد.", show_alert=True)
+
+
+@admin_router.callback_query(F.data == "limit:custom")
+async def cb_limit_custom_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.waiting_for_dup_limit)
+    await _safe_edit_message(
+        callback,
+        f"✏️ <b>وارد کردن عدد دلخواه برای خشاب ضدتکرار</b>\n\n"
+        f"لطفاً یک عدد صحیح بین <b>{MIN_NEWS_CHECK_LIMIT}</b> تا <b>{MAX_NEWS_CHECK_LIMIT}</b> ارسال کنید:\n"
+        f"مثال: <code>70</code>",
+        get_cancel_keyboard(back_target="menu:limit"),
+    )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.waiting_for_dup_limit)
+async def fsm_receive_dup_limit(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer(
+            f"❌ ورودی نامعتبر است. لطفاً فقط یک عدد بین <b>{MIN_NEWS_CHECK_LIMIT}</b> تا <b>{MAX_NEWS_CHECK_LIMIT}</b> بفرستید:",
+            reply_markup=get_cancel_keyboard(back_target="menu:limit"),
+            parse_mode="HTML",
+        )
+        return
+
+    saved_limit = await set_duplicate_check_limit(int(message.text.strip()))
+    await state.clear()
+    actor_id = message.from_user.id if message.from_user else 0
+    logger.info(f"خشاب ضدتکرار توسط ادمین ({actor_id}) به صورت دلخواه روی {saved_limit} تنظیم شد.")
+
+    text = await _build_limit_menu_text()
+    await message.answer(
+        f"✅ خشاب ضدتکرار روی <b>{saved_limit} پست اخیر</b> ذخیره شد.\n\n{text}",
+        reply_markup=get_limit_menu_keyboard(saved_limit),
+        parse_mode="HTML",
+    )
+
+
+# ==========================================
+# ۵. مدیریت کانال‌های مبدا از طریق پنل و FSM
 # ==========================================
 
 @admin_router.callback_query(F.data == "menu:channels")
@@ -349,7 +496,6 @@ async def cb_ch_add_start(callback: CallbackQuery, state: FSMContext) -> None:
 
 @admin_router.message(AdminStates.waiting_for_channel)
 async def fsm_receive_channel(message: Message, state: FSMContext) -> None:
-    # پشتیبانی هم‌زمان از ساختار جدید forward_origin و ساختار قدیمی forward_from_chat در aiogram 3.x
     channel_identifier: str | None = None
 
     if isinstance(message.forward_origin, MessageOriginChannel):
@@ -445,7 +591,7 @@ async def cb_ch_delete_confirm(callback: CallbackQuery) -> None:
 
 
 # ==========================================
-# ۵. مدیریت ادمین‌ها (مخصوص مالک اصلی OWNER_ID)
+# ۶. مدیریت ادمین‌ها (مخصوص مالک اصلی OWNER_ID)
 # ==========================================
 
 @admin_router.callback_query(F.data == "menu:admins")

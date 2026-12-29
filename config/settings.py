@@ -42,7 +42,7 @@ GEMINI_API_KEYS: list[str] = [k.strip() for k in _raw_gemini_keys.split(",") if 
 if not GEMINI_API_KEYS:
     raise ValueError("❌ حداقل یک کلید معتبر در GEMINI_API_KEY در فایل .env مورد نیاز است!")
 
-GEMINI_MODEL_NAME: str = "gemini-3.5-flash-lite"
+GEMINI_MODEL_NAME: str = _get_env_str("GEMINI_MODEL_NAME", default="gemini-4-hydrogen")
 
 # --- ۴. تنظیمات کانال‌ها، گروه واسط و مالک ---
 OWNER_ID: int = _get_env_int("OWNER_ID")
@@ -88,7 +88,7 @@ ALLOWED_NEWS_AGENCIES: list[str] = [
     "طرفداری", "tarafdari",
     "فوتبال ۳۶۰", "football360",
     "باشگاه پرسپولیس", "fc-perspolis", "perspolisfc",
-    "footballeticket", "gishe3", "ticket", "bilit"
+    "footballeticket", "gishe3", "ticket", "bilit",
 ]
 
 # کلیدواژه‌های قطعی پست‌های تبلیغاتی برای مسدودسازی فوری پیش از فراخوانی هوش مصنوعی
@@ -120,8 +120,10 @@ AD_BLOCK_KEYWORDS: list[str] = [
 # حداکثر فاصله مجاز برای اثر انگشت تصویری (pHash) جهت تشخیص عکس/ویدیوی تکراری
 PHASH_SIMILARITY_THRESHOLD: int = 8
 
-# تعداد خبرهای اخیر برای مقایسه معنایی متن تکراری توسط جمینای (افزایش به ۴۰ پست آخر)
+# تعداد پیش‌فرض و بازه مجاز خشاب ضدتکرار (قابل تغییر پویا از پنل مدیریت)
 RECENT_NEWS_CHECK_LIMIT: int = 40
+MIN_NEWS_CHECK_LIMIT: int = 10
+MAX_NEWS_CHECK_LIMIT: int = 150
 
 # ساعت اجرای پاک‌سازی خودکار ۲۴ ساعته دیتابیس (ساعت ۴:۰۰ بامداد)
 CLEANUP_HOUR: int = 4

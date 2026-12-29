@@ -4,9 +4,16 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 # حداکثر تعداد کانال قابل نمایش در هر صفحه برای جلوگیری از محدودیت ۱۰۰ دکمه تلگرام
 CHANNELS_PER_PAGE: int = 15
 
+# گزینه‌های آماده برای تغییر سریع خشاب ضدتکرار
+PRESET_LIMITS: tuple[int, ...] = (30, 40, 60, 80, 100)
 
-def get_main_menu_keyboard(is_active: bool, is_owner: bool = False) -> InlineKeyboardMarkup:
-    """ساخت منوی اصلی پنل مدیریت با نمایش وضعیت لحظه‌ای ربات."""
+
+def get_main_menu_keyboard(
+    is_active: bool,
+    is_owner: bool = False,
+    dup_limit: int = 40,
+) -> InlineKeyboardMarkup:
+    """ساخت منوی اصلی پنل مدیریت با نمایش وضعیت لحظه‌ای ربات و خشاب ضدتکرار."""
     builder = InlineKeyboardBuilder()
 
     if is_active:
@@ -21,6 +28,12 @@ def get_main_menu_keyboard(is_active: bool, is_owner: bool = False) -> InlineKey
         InlineKeyboardButton(text="📡 کانال‌های مبدا", callback_data="menu:channels"),
         InlineKeyboardButton(text="📊 آمار ۲۴ ساعته", callback_data="menu:stats"),
     )
+    builder.row(
+        InlineKeyboardButton(
+            text=f"♻️ خشاب ضدتکرار ({dup_limit} پست)",
+            callback_data="menu:limit",
+        )
+    )
 
     if is_owner:
         builder.row(
@@ -32,6 +45,27 @@ def get_main_menu_keyboard(is_active: bool, is_owner: bool = False) -> InlineKey
             InlineKeyboardButton(text="🧹 پاک‌سازی دیتابیس", callback_data="bot:cleanup"),
         )
 
+    return builder.as_markup()
+
+
+def get_limit_menu_keyboard(current_limit: int) -> InlineKeyboardMarkup:
+    """کیبورد تنظیم سریع و دلخواه خشاب ضدتکرار."""
+    builder = InlineKeyboardBuilder()
+
+    preset_buttons: list[InlineKeyboardButton] = []
+    for val in PRESET_LIMITS:
+        label = f"✅ {val}" if val == current_limit else str(val)
+        preset_buttons.append(
+            InlineKeyboardButton(text=label, callback_data=f"limit:set:{val}")
+        )
+    builder.row(*preset_buttons)
+
+    builder.row(
+        InlineKeyboardButton(text="✏️ وارد کردن عدد دلخواه", callback_data="limit:custom")
+    )
+    builder.row(
+        InlineKeyboardButton(text="🔙 بازگشت به منوی اصلی", callback_data="menu:main")
+    )
     return builder.as_markup()
 
 
@@ -82,7 +116,6 @@ def get_remove_channel_keyboard(channels: list[dict], page: int = 0) -> InlineKe
             )
         )
 
-    # دکمه‌های ناوبری صفحات در صورت بیش از یک صفحه بودن کانال‌ها
     if total_pages > 1:
         nav_buttons: list[InlineKeyboardButton] = []
         if safe_page > 0:
@@ -138,4 +171,3 @@ def get_cancel_keyboard(back_target: str = "menu:main") -> InlineKeyboardMarkup:
     builder.row(InlineKeyboardButton(text="✖️ انصراف و بازگشت", callback_data=f"fsm:cancel:{safe_target}"))
     return builder.as_markup()
 
-    

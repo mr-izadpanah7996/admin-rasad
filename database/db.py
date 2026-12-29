@@ -1,6 +1,8 @@
 import aiosqlite
 from config.settings import (
     DB_PATH,
+    MAX_NEWS_CHECK_LIMIT,
+    MIN_NEWS_CHECK_LIMIT,
     OWNER_ID,
     RECENT_NEWS_CHECK_LIMIT,
     STAGING_GROUP_ID,
@@ -27,7 +29,7 @@ async def _connect() -> aiosqlite.Connection:
 
 
 async def init_db() -> None:
-    """ایجاد جداول دائمی و موقت و مقداردهی اولیه تنظیمات در صورت اولین اجرا."""
+    """ایجاد جداول دائمی و موقت، مهاجرت خودکار ستون‌های جدید و مقداردهی اولیه تنظیمات."""
     db = await _connect()
     try:
         # فعال‌سازی حالت WAL برای اجرای هم‌زمان و بدون تداخل Telethon و aiogram
@@ -35,15 +37,24 @@ async def init_db() -> None:
         await db.execute("PRAGMA synchronous=NORMAL;")
 
         # --- الف) جداول دائمی (Persistent Tables) ---
-        await db.execute("""
+        await db.execute(f"""
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 is_active INTEGER NOT NULL DEFAULT 1,
                 staging_group_id INTEGER NOT NULL,
                 target_channel_id INTEGER NOT NULL,
-                target_channel_username TEXT NOT NULL
+                target_channel_username TEXT NOT NULL,
+                duplicate_check_limit INTEGER NOT NULL DEFAULT {RECENT_NEWS_CHECK_LIMIT}
             );
         """)
+
+        # مهاجرت خودکار برای دیتابیس‌های قدیمی که ستون duplicate_check_limit را ندارند
+        async with db.execute("PRAGMA table_info(settings);") as cursor:
+            columns = {row[1] for row in await cursor.fetchall()}
+        if "duplicate_check_limit" not in columns:
+            await db.execute(
+                f"ALTER TABLE settings ADD COLUMN duplicate_check_limit INTEGER NOT NULL DEFAULT {RECENT_NEWS_CHECK_LIMIT};"
+            )
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS admins (
@@ -86,9 +97,9 @@ async def init_db() -> None:
         # درج تنظیمات اولیه از .env در صورت نبودن رکورد (فقط بار اول)
         await db.execute("""
             INSERT OR IGNORE INTO settings (
-                id, is_active, staging_group_id, target_channel_id, target_channel_username
-            ) VALUES (1, 1, ?, ?, ?);
-        """, (STAGING_GROUP_ID, TARGET_CHANNEL_ID, TARGET_CHANNEL_USERNAME))
+                id, is_active, staging_group_id, target_channel_id, target_channel_username, duplicate_check_limit
+            ) VALUES (1, 1, ?, ?, ?, ?);
+        """, (STAGING_GROUP_ID, TARGET_CHANNEL_ID, TARGET_CHANNEL_USERNAME, RECENT_NEWS_CHECK_LIMIT))
 
         # ثبت مالک اصلی به عنوان اولین ادمین
         await db.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?);", (OWNER_ID,))
@@ -123,8 +134,37 @@ async def set_bot_active(active: bool) -> None:
         await db.close()
 
 
+async def get_duplicate_check_limit() -> int:
+    """دریافت تعداد پویای خشاب ضدتکرار از دیتابیس."""
+    db = await _connect()
+    try:
+        async with db.execute("SELECT duplicate_check_limit FROM settings WHERE id = 1;") as cursor:
+            row = await cursor.fetchone()
+            if row and row[0] is not None:
+                val = int(row[0])
+                return max(MIN_NEWS_CHECK_LIMIT, min(MAX_NEWS_CHECK_LIMIT, val))
+            return RECENT_NEWS_CHECK_LIMIT
+    finally:
+        await db.close()
+
+
+async def set_duplicate_check_limit(limit: int) -> int:
+    """تغییر پویای تعداد خشاب ضدتکرار در بازه مجاز و برگرداندن مقدار نهایی ذخیره‌شده."""
+    safe_limit = max(MIN_NEWS_CHECK_LIMIT, min(MAX_NEWS_CHECK_LIMIT, int(limit)))
+    db = await _connect()
+    try:
+        await db.execute(
+            "UPDATE settings SET duplicate_check_limit = ? WHERE id = 1;",
+            (safe_limit,),
+        )
+        await db.commit()
+        return safe_limit
+    finally:
+        await db.close()
+
+
 async def get_system_settings() -> dict:
-    """دریافت تمام تنظیمات کانال‌ها و گروه واسط."""
+    """دریافت تمام تنظیمات کانال‌ها، گروه واسط و خشاب ضدتکرار."""
     db = await _connect()
     try:
         db.row_factory = aiosqlite.Row
@@ -284,8 +324,9 @@ async def add_published_record(text_summary: str | None, media_phash: str | None
         await db.close()
 
 
-async def get_recent_published_records(limit: int = RECENT_NEWS_CHECK_LIMIT) -> list[dict]:
-    """دریافت ۴۰ خبر متنی اخیر منتشرشده در ۲۴ ساعت گذشته برای مقایسه ضدتکرار."""
+async def get_recent_published_records(limit: int | None = None) -> list[dict]:
+    """دریافت خبرهای متنی اخیر منتشرشده در ۲۴ ساعت گذشته بر اساس تعداد پویای خشاب ضدتکرار."""
+    effective_limit = limit if limit is not None else await get_duplicate_check_limit()
     db = await _connect()
     try:
         db.row_factory = aiosqlite.Row
@@ -297,15 +338,16 @@ async def get_recent_published_records(limit: int = RECENT_NEWS_CHECK_LIMIT) -> 
               AND created_at >= datetime('now', '-24 hours')
             ORDER BY id DESC
             LIMIT ?;
-        """, (limit,)) as cursor:
+        """, (effective_limit,)) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
     finally:
         await db.close()
 
 
-async def get_recent_media_phashes(limit: int = RECENT_NEWS_CHECK_LIMIT) -> list[str]:
-    """دریافت اثر انگشت‌های تصویری اخیر ثبت‌شده در ۲۴ ساعت گذشته."""
+async def get_recent_media_phashes(limit: int | None = None) -> list[str]:
+    """دریافت اثر انگشت‌های تصویری اخیر ثبت‌شده در ۲۴ ساعت گذشته بر اساس خشاب ضدتکرار."""
+    effective_limit = limit if limit is not None else await get_duplicate_check_limit()
     db = await _connect()
     try:
         async with db.execute("""
@@ -316,7 +358,7 @@ async def get_recent_media_phashes(limit: int = RECENT_NEWS_CHECK_LIMIT) -> list
               AND created_at >= datetime('now', '-24 hours')
             ORDER BY id DESC
             LIMIT ?;
-        """, (limit * 2,)) as cursor:
+        """, (effective_limit * 2,)) as cursor:
             rows = await cursor.fetchall()
             return [row[0] for row in rows]
     finally:

@@ -20,13 +20,13 @@ from telethon.tl.types import (
 )
 from config.settings import (
     ALLOWED_NEWS_AGENCIES,
-    RECENT_NEWS_CHECK_LIMIT,
     STAGING_GROUP_ID,
     TARGET_CHANNEL_ID,
     TEMP_DIR,
 )
 from database.db import (
     add_published_record,
+    get_duplicate_check_limit,
     get_recent_media_phashes,
     get_recent_published_records,
     get_source_channel_ids,
@@ -67,6 +67,9 @@ _PROCESSING_SEMAPHORE = asyncio.Semaphore(1)
 # کش سریع در حافظه برای جلوگیری از پردازش دوباره پیام‌ها یا آلبوم‌های تکراری در تلگرام
 _SEEN_EVENT_KEYS: OrderedDict[str, bool] = OrderedDict()
 _MAX_SEEN_CACHE_SIZE: int = 500
+
+# حداقل طول متن کپشن برای اعتماد به تاییدیه جمینای در ویدیوهای نشست خبری سریالی
+_MIN_TEXT_LEN_FOR_SERIAL_VIDEO: int = 25
 
 
 def _mark_and_check_already_seen(chat_id: int, messages: list[Message]) -> bool:
@@ -220,6 +223,7 @@ async def _reply_in_staging(reply_to_msg_id: int | None, status_html: str) -> No
 
 async def _process_single_photo(
     msg: Message,
+    check_limit: int,
 ) -> tuple[bool, Path | None, str | None, str, str, list[Path]]:
     """
     دانلود و تحلیل یک تصویر.
@@ -234,13 +238,13 @@ async def _process_single_photo(
     dl_path = Path(downloaded)
     temp_files.append(dl_path)
 
-    # ۱. بررسی اثر انگشت تصویری (pHash)
+    # ۱. بررسی اثر انگشت تصویری (pHash) بر اساس خشاب پویا
     phash = await compute_image_phash(dl_path)
-    existing_phashes = await get_recent_media_phashes()
+    existing_phashes = await get_recent_media_phashes(limit=check_limit)
     if is_duplicate_phash(phash, existing_phashes):
         logger.info("تصویر تکراری تشخیص داده شد (pHash). پست مسدود شد.")
         await log_daily_stat("duplicate_blocked")
-        return False, None, phash, "", f"تصویر تکراری (مشابه {RECENT_NEWS_CHECK_LIMIT} پست اخیر)", temp_files
+        return False, None, phash, "", f"تصویر تکراری (مشابه {check_limit} پست اخیر)", temp_files
 
     # ۲. بررسی واترمارک با جمینای
     wm_result = await analyze_image_watermark(dl_path)
@@ -274,6 +278,8 @@ async def _process_single_photo(
 
 async def _process_single_video(
     msg: Message,
+    check_limit: int,
+    skip_phash_duplicate: bool = False,
 ) -> tuple[bool, Path | None, Path | None, str | None, str, str, list[Path]]:
     """
     دانلود و تحلیل یک ویدیو (بررسی واترمارک متحرک/ثابت، اثر انگشت فریم و ساخت تامنیل اختصاصی).
@@ -295,14 +301,15 @@ async def _process_single_video(
         logger.warning("استخراج فریم از ویدیو ناموفق بود؛ انتشار برای ایمنی متوقف شد.")
         return False, None, None, None, "", "خطا در استخراج فریم‌های ویدیو", temp_files
 
-    # ۲. محاسبه pHash روی فریم میانی برای تشخیص ویدیوی تکراری
+    # ۲. محاسبه pHash روی فریم میانی (در ویدیوهای نشست خبری که متنشان جدید تایید شده، فقط ذخیره می‌شود و بلاک نمی‌کند)
     mid_frame = frames[len(frames) // 2]
     phash = await compute_image_phash(mid_frame)
-    existing_phashes = await get_recent_media_phashes()
-    if is_duplicate_phash(phash, existing_phashes):
-        logger.info("ویدیوی تکراری تشخیص داده شد (pHash). پست مسدود شد.")
-        await log_daily_stat("duplicate_blocked")
-        return False, None, None, phash, "", f"ویدیوی تکراری (مشابه {RECENT_NEWS_CHECK_LIMIT} پست اخیر)", temp_files
+    if not skip_phash_duplicate:
+        existing_phashes = await get_recent_media_phashes(limit=check_limit)
+        if is_duplicate_phash(phash, existing_phashes):
+            logger.info("ویدیوی تکراری تشخیص داده شد (pHash). پست مسدود شد.")
+            await log_daily_stat("duplicate_blocked")
+            return False, None, None, phash, "", f"ویدیوی تکراری (مشابه {check_limit} پست اخیر)", temp_files
 
     # ۳. بررسی واترمارک ثابت یا متحرک با جمینای
     vid_wm = await analyze_video_frames_watermark(frames)
@@ -418,13 +425,16 @@ async def _send_slidable_album(
 
 
 async def _handle_post_pipeline(messages: list[Message]) -> None:
-    """خط لوله کامل پردازش، فیلتر نظرسنجی و تبلیغات، بازنویسی هوشمند، کاور واترمارک و گزارش زنده در گروه واسط."""
+    """خط لوله کامل پردازش، فیلتر نظرسنجی و تبلیغات، ضدتکرار پویا، بازنویسی هوشمند و گزارش زنده در گروه واسط."""
     async with _PROCESSING_SEMAPHORE:
         all_temp_files: list[Path] = []
         staged_msg_id: int | None = None
 
         try:
             ordered_messages = sorted(messages, key=lambda m: m.id)
+
+            # خواندن مقدار زنده خشاب ضدتکرار از دیتابیس
+            check_limit = await get_duplicate_check_limit()
 
             # ۱. ارسال نسخه خام به گروه واسط و دریافت آیدی پیام برای گزارش زنده
             staged_msg_id = await _forward_to_staging(ordered_messages)
@@ -464,12 +474,13 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
                 )
                 return
 
-            # ۴. پردازش هوشمند متن کامل با جمینای (تشخیص تبلیغ + مقایسه با ۴۰ خبر اخیر + بازنویسی انتخابی)
+            # ۴. پردازش هوشمند متن کامل با جمینای (تشخیص تبلیغ + مقایسه با خشاب پویا + بازنویسی انتخابی)
             text_for_signing = raw_text
             text_status_note = "بدون متن"
+            ai_verified_new_text = False
 
             if full_text_for_ai:
-                recent_records = await get_recent_published_records(limit=RECENT_NEWS_CHECK_LIMIT)
+                recent_records = await get_recent_published_records(limit=check_limit)
                 ai_text_res = await process_post_text_with_ai(full_text_for_ai, recent_records)
 
                 if ai_text_res.api_failed:
@@ -491,14 +502,18 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
                     return
 
                 if ai_text_res.is_duplicate:
-                    reason = ai_text_res.duplicate_reason or f"مشابه یکی از {RECENT_NEWS_CHECK_LIMIT} خبر اخیر"
+                    reason = ai_text_res.duplicate_reason or f"مشابه یکی از {check_limit} خبر اخیر"
                     logger.info(f"خبر متنی تکراری مسدود شد | دلیل: {reason}")
                     await log_daily_stat("duplicate_blocked")
                     await _reply_in_staging(
                         staged_msg_id,
-                        f"♻️ <b>مسدود شد (تکراری در {RECENT_NEWS_CHECK_LIMIT} پست اخیر):</b> {html.escape(reason)}",
+                        f"♻️ <b>مسدود شد (تکراری در {check_limit} پست اخیر):</b> {html.escape(reason)}",
                     )
                     return
+
+                # اگر متن کپشن قابل‌توجه است و جمینای آن را جدید تایید کرد (برای جلوگیری از بلاک شدن نشست‌های خبری سریالی)
+                if len(full_text_for_ai) >= _MIN_TEXT_LEN_FOR_SERIAL_VIDEO:
+                    ai_verified_new_text = True
 
                 if ai_text_res.rewritten_text.strip():
                     text_for_signing = ai_text_res.rewritten_text.strip()
@@ -538,7 +553,10 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
             for m in ordered_messages:
                 if _is_photo_message(m):
                     media_index += 1
-                    ok, f_path, phash, wm_note, reject_reason, temps = await _process_single_photo(m)
+                    ok, f_path, phash, wm_note, reject_reason, temps = await _process_single_photo(
+                        m,
+                        check_limit=check_limit,
+                    )
                     all_temp_files.extend(temps)
                     if not ok or not f_path:
                         prefix = f"اسلاید {media_index}: " if len(ordered_messages) > 1 else ""
@@ -555,7 +573,11 @@ async def _handle_post_pipeline(messages: list[Message]) -> None:
 
                 elif _is_video_message(m):
                     media_index += 1
-                    ok, f_path, thumb_path, phash, wm_note, reject_reason, temps = await _process_single_video(m)
+                    ok, f_path, thumb_path, phash, wm_note, reject_reason, temps = await _process_single_video(
+                        m,
+                        check_limit=check_limit,
+                        skip_phash_duplicate=ai_verified_new_text,
+                    )
                     all_temp_files.extend(temps)
                     if not ok or not f_path:
                         prefix = f"اسلاید {media_index}: " if len(ordered_messages) > 1 else ""
@@ -687,6 +709,6 @@ def register_telethon_handlers() -> None:
         logger.info(f"پست جدید (ID: {event.message.id}) از کانال {norm_chat} دریافت شد.")
         await _handle_post_pipeline([event.message])
 
-    logger.info("هندلرهای مانیتورینگ زنده Telethon (شامل تامنیل ویدیو و ضدتکرار حافظه) با موفقیت ثبت شدند.")
+    logger.info("هندلرهای مانیتورینگ زنده Telethon (شامل تامنیل ویدیو، ضدتکرار پویا و نشست خبری) با موفقیت ثبت شدند.")
 
     
