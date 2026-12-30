@@ -9,14 +9,16 @@ from pydantic import BaseModel, Field
 from config.settings import (
     ALLOWED_NEWS_AGENCIES,
     GEMINI_API_KEYS,
+    GEMINI_FALLBACK_MODEL_NAME,
     GEMINI_MODEL_NAME,
 )
 
 logger = logging.getLogger(__name__)
 
-# تنظیمات تلاش مجدد هنگام بروز خطای شبکه، شلوغی سرور یا محدودیت کلید
-MAX_RETRY_ATTEMPTS: int = 7
-RETRY_DELAY_SECONDS: float = 5.0
+# تنظیمات تایم‌اوت و تلاش مجدد هنگام بروز خطای شبکه، شلوغی سرور یا محدودیت کلید
+MAX_RETRY_ATTEMPTS: int = 5
+RETRY_DELAY_SECONDS: float = 3.0
+REQUEST_TIMEOUT_SECONDS: float = 40.0
 
 # تنظیمات ایمنی برای جلوگیری از مسدود شدن کری‌خوانی‌ها و بحث‌های داغ فوتبالی
 _SAFETY_SETTINGS = [
@@ -142,13 +144,19 @@ def _guess_mime_type(file_path: Path) -> str:
 
 
 # ==========================================
-# ۳. مدیریت چرخش کلیدهای جمینای و تلاش مجدد
+# ۳. مدیریت چرخش کلیدهای جمینای، تایم‌اوت و مدل پشتیبان (Fallback)
 # ==========================================
 
 class GeminiManager:
-    def __init__(self, api_keys: list[str], model_name: str) -> None:
+    def __init__(
+        self,
+        api_keys: list[str],
+        model_name: str,
+        fallback_model_name: str = "",
+    ) -> None:
         self.api_keys = api_keys
         self.model_name = model_name
+        self.fallback_model_name = fallback_model_name
         self._current_index = 0
         self._clients = [genai.Client(api_key=key) for key in api_keys]
 
@@ -168,23 +176,27 @@ class GeminiManager:
         temperature: float = 0.1,
     ):
         """
-        ارسال درخواست به جمینای با ۷ بار تلاش مجدد، وقفه ۵ ثانیه‌ای بین تلاش‌ها
-        و چرخش خودکار روی کلیدهای API هنگام بروز هرگونه خطا.
+        ارسال درخواست به جمینای با تایم‌اوت ۴۰ ثانیه‌ای، چرخش کلیدها
+        و سوئیچ خودکار به مدل پشتیبان هنگام شلوغی سرور (503/429) یا تایم‌اوت.
         """
         last_error: Exception | None = None
+        active_model = self.model_name
 
         for attempt in range(1, MAX_RETRY_ATTEMPTS + 1):
             idx, client = self._get_client()
             try:
-                response = await client.aio.models.generate_content(
-                    model=self.model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                        temperature=temperature,
-                        safety_settings=_SAFETY_SETTINGS,
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=active_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=schema,
+                            temperature=temperature,
+                            safety_settings=_SAFETY_SETTINGS,
+                        ),
                     ),
+                    timeout=REQUEST_TIMEOUT_SECONDS,
                 )
                 raw_json = getattr(response, "text", None)
                 if raw_json:
@@ -193,11 +205,35 @@ class GeminiManager:
                 raise ValueError("پاسخ خالی از Gemini دریافت شد.")
             except Exception as e:
                 last_error = e
-                logger.warning(
-                    f"خطا در کلید شماره {idx + 1} جمینای "
-                    f"(تلاش {attempt}/{MAX_RETRY_ATTEMPTS}): {e}"
+                is_timeout = isinstance(e, asyncio.TimeoutError)
+                err_upper = str(e).upper()
+                is_overloaded = is_timeout or any(
+                    token in err_upper
+                    for token in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED")
                 )
+
+                err_desc = f"تایم‌اوت پس از {REQUEST_TIMEOUT_SECONDS:.0f} ثانیه" if is_timeout else str(e)
+                logger.warning(
+                    f"خطا در کلید شماره {idx + 1} با مدل {active_model} "
+                    f"(تلاش {attempt}/{MAX_RETRY_ATTEMPTS}): {err_desc}"
+                )
+
                 if attempt < MAX_RETRY_ATTEMPTS:
+                    # سوئیچ فوری به مدل پشتیبان در صورت شلوغی یا تایم‌اوت مدل اصلی
+                    if (
+                        is_overloaded
+                        and active_model == self.model_name
+                        and self.fallback_model_name
+                        and self.fallback_model_name != self.model_name
+                    ):
+                        active_model = self.fallback_model_name
+                        logger.warning(
+                            f"مدل اصلی ({self.model_name}) شلوغ یا بدون پاسخ بود؛ "
+                            f"سوئیچ خودکار به مدل پشتیبان ({active_model})..."
+                        )
+                        await asyncio.sleep(1.5)
+                        continue
+
                     self._rotate_key()
                     logger.info(f"صبر به مدت {RETRY_DELAY_SECONDS:.0f} ثانیه قبل از تلاش مجدد...")
                     await asyncio.sleep(RETRY_DELAY_SECONDS)
@@ -208,7 +244,11 @@ class GeminiManager:
 
 
 # ساخت یک نمونه سراسری برای استفاده در کل پروژه
-_gemini = GeminiManager(api_keys=GEMINI_API_KEYS, model_name=GEMINI_MODEL_NAME)
+_gemini = GeminiManager(
+    api_keys=GEMINI_API_KEYS,
+    model_name=GEMINI_MODEL_NAME,
+    fallback_model_name=GEMINI_FALLBACK_MODEL_NAME,
+)
 
 
 # ==========================================

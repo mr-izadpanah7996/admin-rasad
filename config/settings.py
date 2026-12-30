@@ -36,13 +36,14 @@ SESSION_STRING: str = _get_env_str("SESSION_STRING")
 # --- ۲. تنظیمات ربات مدیریتی aiogram ---
 BOT_TOKEN: str = _get_env_str("BOT_TOKEN")
 
-# --- ۳. تنظیمات هوش مصنوعی Google Gemini (با پشتیبانی از چرخش چند کلید) ---
+# --- ۳. تنظیمات هوش مصنوعی Google Gemini (با پشتیبانی از چرخش چند کلید و مدل پشتیبان) ---
 _raw_gemini_keys = os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEYS") or ""
 GEMINI_API_KEYS: list[str] = [k.strip() for k in _raw_gemini_keys.split(",") if k.strip()]
 if not GEMINI_API_KEYS:
     raise ValueError("❌ حداقل یک کلید معتبر در GEMINI_API_KEY در فایل .env مورد نیاز است!")
 
 GEMINI_MODEL_NAME: str = _get_env_str("GEMINI_MODEL_NAME", default="gemini-4-hydrogen")
+GEMINI_FALLBACK_MODEL_NAME: str = _get_env_str("GEMINI_FALLBACK_MODEL_NAME", default="gemini-3.8-flash")
 
 # --- ۴. تنظیمات کانال‌ها، گروه واسط و مالک ---
 OWNER_ID: int = _get_env_int("OWNER_ID")
