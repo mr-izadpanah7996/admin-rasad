@@ -42,8 +42,8 @@ GEMINI_API_KEYS: list[str] = [k.strip() for k in _raw_gemini_keys.split(",") if 
 if not GEMINI_API_KEYS:
     raise ValueError("❌ حداقل یک کلید معتبر در GEMINI_API_KEY در فایل .env مورد نیاز است!")
 
-GEMINI_MODEL_NAME: str = _get_env_str("GEMINI_MODEL_NAME", default="gemini-4-hydrogen")
-GEMINI_FALLBACK_MODEL_NAME: str = _get_env_str("GEMINI_FALLBACK_MODEL_NAME", default="gemini-3.8-flash")
+GEMINI_MODEL_NAME: str = _get_env_str("GEMINI_MODEL_NAME", default="gemini-3.8-flash")
+GEMINI_FALLBACK_MODEL_NAME: str = _get_env_str("GEMINI_FALLBACK_MODEL_NAME", default="gemini-3.5-flash-lite")
 
 # --- ۴. تنظیمات کانال‌ها، گروه واسط و مالک ---
 OWNER_ID: int = _get_env_int("OWNER_ID")

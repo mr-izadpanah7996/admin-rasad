@@ -15,10 +15,10 @@ from config.settings import (
 
 logger = logging.getLogger(__name__)
 
-# تنظیمات تایم‌اوت و تلاش مجدد هنگام بروز خطای شبکه، شلوغی سرور یا محدودیت کلید
+# تنظیمات تایم‌اوت سریع و تلاش مجدد هنگام بروز خطای شبکه، شلوغی سرور یا محدودیت کلید
 MAX_RETRY_ATTEMPTS: int = 5
-RETRY_DELAY_SECONDS: float = 3.0
-REQUEST_TIMEOUT_SECONDS: float = 40.0
+RETRY_DELAY_SECONDS: float = 2.0
+REQUEST_TIMEOUT_SECONDS: float = 25.0
 
 # تنظیمات ایمنی برای جلوگیری از مسدود شدن کری‌خوانی‌ها و بحث‌های داغ فوتبالی
 _SAFETY_SETTINGS = [
@@ -176,8 +176,8 @@ class GeminiManager:
         temperature: float = 0.1,
     ):
         """
-        ارسال درخواست به جمینای با تایم‌اوت ۴۰ ثانیه‌ای، چرخش کلیدها
-        و سوئیچ خودکار به مدل پشتیبان هنگام شلوغی سرور (503/429) یا تایم‌اوت.
+        ارسال درخواست به جمینای با تایم‌اوت ۲۵ ثانیه‌ای، چرخش کلیدها
+        و سوئیچ خودکار به مدل پشتیبان هنگام شلوغی سرور، خطای داخلی یا تایم‌اوت.
         """
         last_error: Exception | None = None
         active_model = self.model_name
@@ -207,9 +207,19 @@ class GeminiManager:
                 last_error = e
                 is_timeout = isinstance(e, asyncio.TimeoutError)
                 err_upper = str(e).upper()
-                is_overloaded = is_timeout or any(
+                should_fallback = is_timeout or any(
                     token in err_upper
-                    for token in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED")
+                    for token in (
+                        "503",
+                        "UNAVAILABLE",
+                        "429",
+                        "RESOURCE_EXHAUSTED",
+                        "DEADLINE_EXCEEDED",
+                        "500",
+                        "INTERNAL",
+                        "404",
+                        "NOT_FOUND",
+                    )
                 )
 
                 err_desc = f"تایم‌اوت پس از {REQUEST_TIMEOUT_SECONDS:.0f} ثانیه" if is_timeout else str(e)
@@ -219,19 +229,19 @@ class GeminiManager:
                 )
 
                 if attempt < MAX_RETRY_ATTEMPTS:
-                    # سوئیچ فوری به مدل پشتیبان در صورت شلوغی یا تایم‌اوت مدل اصلی
+                    # سوئیچ فوری به مدل پشتیبان در صورت شلوغی، خطا یا تایم‌اوت مدل اصلی
                     if (
-                        is_overloaded
+                        should_fallback
                         and active_model == self.model_name
                         and self.fallback_model_name
                         and self.fallback_model_name != self.model_name
                     ):
                         active_model = self.fallback_model_name
                         logger.warning(
-                            f"مدل اصلی ({self.model_name}) شلوغ یا بدون پاسخ بود؛ "
+                            f"مدل اصلی ({self.model_name}) شلوغ یا ناموفق بود؛ "
                             f"سوئیچ خودکار به مدل پشتیبان ({active_model})..."
                         )
-                        await asyncio.sleep(1.5)
+                        await asyncio.sleep(1.0)
                         continue
 
                     self._rotate_key()
